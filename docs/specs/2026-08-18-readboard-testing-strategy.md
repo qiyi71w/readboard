@@ -43,7 +43,7 @@ ReadBoard 已经有相当厚的验证层，但它们被一概叫成“单测”�
 
 ## 词汇
 
-沿用 `CONTEXT.md` 的 Control Center、Settings Draft、Hosted Update、Fox Identity Selection、Semantic Message。
+沿用 `GLOSSARY.md` 的 Control Center、Settings Draft、Hosted Update、Fox Identity、Semantic Message。
 
 本文件额外使用：
 
