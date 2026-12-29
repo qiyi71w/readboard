@@ -46,6 +46,18 @@ namespace Readboard.VerificationTests.Logging
             return Parse(processSessionId);
         }
 
+        public static LoggingRuntime AttachJournal(SyncSessionCoordinator coordinator, MemoryLoggingFileSystem fs)
+        {
+            var options = Contract(diagnostics: true);
+            var runtime = Start(options, fs);
+            string offer = null;
+            var protocol = new LoggingHandshakeController(options, runtime, line => offer = line);
+            coordinator.AttachLoggingHandshake(protocol);
+            protocol.EmitCapability();
+            protocol.TryHandleInbound("readboardJournalOpen " + options.ProcessSessionId + " probe");
+            protocol.TryHandleInbound(offer.Replace("Ready", "Accept"));
+            return runtime;
+        }
         public static LoggingRuntime Start(
             LaunchOptions options,
             MemoryLoggingFileSystem fileSystem,

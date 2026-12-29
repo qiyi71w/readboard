@@ -87,12 +87,31 @@ readboard.exe yzy <aiTime> <playouts> <firstPolicy> <transport> <language> <tcpP
 
 启用宿主诊断（`--diagnostics on` 或现有 `readboardLoggingSet` 控制）后，ReadBoard 的 `app.log` 记录以下事件：
 
-- `fox.autoplay.window`：窗口／房间识别上下文变化、绑定失效、前后句柄和窗口修订号。
-- `fox.autoplay.players`：正式采样或每秒最多一次的缓存旁路观察；包含 `sampled`、`cachedColor`、`observedColor`、玩家数量及 `reader` 诊断字符串。绑定读取成功时，`reader` 包含 `binding=matched`、`hwnd`、`room`、`list`、`players`，其中 `room` 是房间面板 HWND；读取失败时记录 `binding=unmatched/changed/incomplete-seats/error`，`error` 另附异常类型。旁路观察只用于日志，不更新识别缓存，也不授予落子权限；关闭诊断即停止额外读取。
+- `fox.autoplay.window`：窗口修订号、绑定失效、窗口类型及房间状态变化。
+- `fox.autoplay.players`：正式采样或每秒最多一次的缓存旁路观察。`sampled=false` 且 `cachedColor` 与 `observedColor` 不同时，可对照识别状态和玩家数判断缓存与当前读取是否一致。旁路观察不更新缓存或授权；关闭诊断即停止额外读取。
 - `fox.autoplay.request`：Control Center 请求授权时的模式、启用状态、同步门禁、颜色和识别状态。
-- `fox.autoplay.play-dispatched`：协调器实际调用协议分发后的颜色、模式及计算参数；不代表宿主已接收或执行。
+- `fox.autoplay.play-dispatched`：协议分发后的颜色和模式，不表示宿主已接收或执行。
 
-昵称不写入日志；玩家座位通过已配置身份的 `observedColor` 表达。事件外层的 `room` 是按 `UserText` 标记的房间 token，导出时遵循宿主隐私处理，与 `reader` 内的房间面板 HWND 不同。换房复现应从旧房间开始录制，保留新房间稳定后的数秒记录。若 `sampled=false` 且 `cachedColor` 与 `observedColor` 不同，即取得缓存与当前读取结果不一致的证据；绑定读取成功时可核对 `reader` 中的 `room/list` 句柄，失败时先检查 `binding` 原因。额外 UI Automation 读取会影响采样时序，诊断版复现失败不能排除竞态。
+### Helper text journal
+
+A host that supports the journal supplies a dedicated absolute `--log-dir` for ReadBoard. Keep it separate from historical logs and from the host journal. Launch and V1 controls retain their exact field counts: capability 7, set 5, observed 9, including the command. Match each observed reply to the current process and latest request. Only the helper-generated `processSessionId` identifies V1 records. The helper projects known event keys, counts, flags, colors and error categories before enqueueing. Host session IDs, launch values, room tokens, nicknames, free text, exception messages and protocol bodies are omitted. The V1 active files remain `app.log`, `trace.log` and `crash.log`. On first write, an older active file is moved intact to `history/`; projected volumes use the V1 UTC archive name with a numeric suffix starting at 1000000000. The existing `capture` control and event directory remain separate. Text controls and journal negotiation grant no image permission.
+
+After V1 capability, a journal-aware host may probe the current connection. Use one ASCII space between fields. For example:
+
+```text
+> readboardJournalOpen helperA request1
+< readboardJournalReady helperA request1 1798533109721133577 1
+> readboardJournalAccept helperA request1 1798533109721133577 1
+< readboardJournalFrame 1798533109721133577 1 2
+```
+
+`>` is host to helper, `<` is helper to host. Open repeats the process ID and supplies a fresh opaque request (1–64 ASCII letters, digits, `_` or `-`). Ready echoes both and adds the helper run and connection. Only accept the latest matching offer on this transport. Send Accept with those exact four fields. Ignore late replies after timeout or disconnect. Without acceptance, including on older peers, continue the ordinary protocol. Each negotiated header immediately precedes its complete board batch, including any context and force-rebuild lines, through `end`. Discard incomplete batches and pending associations on disconnect. Treat run as a decimal integer, not a JavaScript Number. Never subtract host and helper monotonic times.
+
+Read `journal-v1/{daily|trace}.YYYY-MM-DD.<run>.<index>.jsonl[.gz]` by channel, run and increasing index. The date is local; run anchors UTC Unix nanoseconds. For a compressed and plain copy of one segment, read the sealed compressed copy once. Ignore `.part`. Each UTF-8 line has `seq` (shared increasing sequence), `us` (monotonic microseconds since helper start), `session`, `connection`, `frame` and `event`. Session 0 is daily; each trace activation gets a separate nonzero session. Frame 0 means no frame. Join by run, connection and frame. A final `null` seals the segment. Preserve complete lines before a damaged tail; a live volume can still be open. Treat historical bytes as untrusted input.
+
+`event.sync` contains `stage`, `outcome`, `duration_us` and stage-specific numbers and flags. Capture and recognition report their own path or failure enum codes. Recognition counts black and white stones, reports `source` and `cached`, and counts changed intersections against the previous valid observation in the same cache generation (`changes=-1` without a baseline). Dispatch distinguishes `prime`, `retry`, `invalid`, `skipped`, `retired`, `unchanged`, `sent` and `stable_sent`; the last two describe transport output, not host adoption. `rows` counts board rows. Follow `move` from `pending` through each `attempt`, optional `confirmation` and `result`; only `visible` reports the observed stone. Confirmation and result durations start at queue admission. A `timeout` result can occur without a final observation. Stopping sync records `authorization:disabled` if the helper had issued an authorization. `authorization` records changes to play authorization. Trace also includes inbound command categories.
+
+Per channel, a bounded queue of 4096 fixed-size entries reserves half its capacity for outcomes over routine detail. `event.gap` reports `count`, `first_us`, `last_us` and `reason` (`overload` or `storage`). Session 18446744073709551615 denotes unassigned loss under extreme churn. V1 observed health and drop counts include the journal. Journal writes resume in a new segment after an append failure. V1 counts only missing records and removes an incomplete last line before appending again. Separate 100 MiB budgets, 10 MiB volumes and seven-day cleanup target a week of daily history; volume and storage failures can shorten coverage. The writers rotate, compress and expire records, including trace files while tracing is off. Fatal crash snapshots are best effort: the UI hands off termination immediately. A dedicated watchdog (or the terminating CLR callback itself) gives the writer a 100 ms wait budget. Normal exit and nonfatal errors do not use this wait.
 
 ### 启动顺序
 
@@ -293,6 +312,43 @@ Capture -> Recognition -> BoardSnapshot -> OutboundBoardSnapshotEmitter
 
 `MainForm.UpdateSelectedWindowHandle` 的 `NoOp` 只表示 Control Center 投影未变，不表示 HWND 未变；当前有效观察仍须切换实际窗口并清除旧标题绑定，`Stale` 仍拒绝。标题读取与截图必须指向同一选定窗口。
 
+### Lossless board frame groups
+
+`BoardFrameRecording` records a controlled, explicitly authorized sequence. `CompleteAsync` drains it; `RevokeAsync` discards pending frames and the unpublished group. For managed history, use the separate negotiation below. V1 settings, including the legacy capture bit, are independent of this permission. Capture never waits for encoding or file I/O.
+
+The recorder uses the RGB pixels already sampled for recognition. Foreground and background selections are already cropped. For a client window, only a resolved board rectangle smaller than the window is eligible. An unavailable board produces a missing record, not an image of the window. Anything covering the selected region can appear in the image.
+
+Read completed `.rbg` files independently. A relative frame reference is the file name plus the record number. Ignore `.part` files. A newly renamed group remains locked for reading until the writer confirms publication. If permission is revoked during the rename, the writer removes the group before releasing its handle. Wait for `RevokeAsync` to complete before acknowledging cleanup. A sequence gap breaks the chain. Each group contains at most 32 records and occupies at most 64 MiB. Drop a damaged group and resume at the next one.
+
+- Little-endian header: `RBG` and version byte `1`, session GUID (16 bytes in .NET byte order), width and height (two 32-bit integers).
+- Records run to the final 32-byte SHA-256 digest of the header and records. Each starts with three signed 64-bit integers (session sequence starting at 1, UTC ticks since 0001-01-01, elapsed ticks since session start; one tick is 100 ns), a kind byte and a signed 32-bit payload length in bytes.
+- Kind `1` starts a group with an 8-bit RGB PNG. Kind `2` is raw DEFLATE over changed blocks in increasing order. Each block contains a 32-bit byte offset aligned to 48 bytes and up to 48 replacement bytes in the preceding frame's tightly packed, top-down RGB array. Only the last block of the image can be short. Kind `3` reuses the previous pixels. Kind `0` marks a missing frame and ends the group. These last two kinds have no payload. A missing frame may stand alone with zero dimensions.
+
+### Managed board history
+
+After accepting the current journal offer, a host can probe for history. Send one ASCII space between fields. `>` is host to helper. Here `identity` stands for **three** fields: the V1 helper process ID, journal run and connection, in that order. `nonce` stands for the fresh 32-hex-digit challenge from this connection. Do not log or export the control lines.
+
+```text
+> readboardHistoryOpen identity 1
+< readboardHistoryReady identity 1 nonce 2
+> readboardHistorySet identity nonce 2 1 normal 2147483648 7 0
+< readboardHistoryObserved identity nonce 2 1 normal pending 0 2147483648 7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+> readboardHistoryQuery identity nonce 3
+> readboardHistorySet identity nonce 4 2 off 2147483648 7 0
+```
+
+- Open is a probe, not a grant. Its last field is the request number. Ready echoes it, then supplies the challenge and version `2`. Wait for this exact match before sending settings. Requests are strictly increasing positive decimal signed 64-bit integers across Open, Set and Query within a connection. Reject stale replies, including on reconnect. Unknown, malformed, mismatched and replayed requests receive no acknowledgement. Silence is not success.
+- Set takes `request generation mode bytes days syncSession` after the challenge. Increase the positive generation on **every** setting change, including revocation (maximum 9223372036854775806). Only `normal` and `all` authorize capture. Require explicit user permission; `all` also requires a session-only request. `off` revokes immediately. `clear` revokes and removes managed history. Both allow background maintenance without new images. Send the chosen limits even when off, also after restart. Defaults are 2147483648 bytes and seven days; supported ranges are 1024–1099511627776 bytes and 1–365 days.
+- Query takes only `request`. Both replies after Set or Query use Observed followed by `identity nonce request generation mode health appliedGeneration limitBytes days usedBytes firstUtc lastUtc`, then four `count firstUtc lastUtc` triples (failed observations, dropped records, expired or evicted records, damaged or interrupted groups detected), then `queuedCount queuedBytes syncSession`. The last field is zero when idle or a positive ID for the current board sync. For `all`, echo the active ID shown when the user requested extra sampling, including when changing limits during that sync. If sync stopped or restarted in transit, the limits apply at normal sampling. All other modes send zero. Times are UTC ticks, zero for absent. Match **all** current identifiers. Poll with a new request until the applied generation matches and health is `ready`. `pending` means a transition, `limit` a group outside the retention limits, `space` insufficient local space, `storage` an I/O or encoding failure. Recheck after recovery. A requested mode does not prove successful storage. Confirm removal only after a matching ready/off reply with zero bytes. Disconnect retires the grant and challenge; on timeout do not assume revocation succeeded while the helper is still connected.
+- Normal sampling retains the first available board, observations before and after a changed position or placement attempt, failure onset and recovery, and a check after a minute without another selection. There is one look-back frame (at most 48 MiB). Repeated failures are counted and sampled at ten-second intervals. A missing image is never replaced with the previous one. `all` additionally retains every changed board image until sync stops, the user leaves this mode or the connection ends. Stop restores normal sampling; an explicit new generation is needed to boost again. A grant change discards pending work. The queue holds at most eight samples and 64 MiB. Check drop counts when reading a busy session.
+
+Files live directly under `<log-dir>/boards-v1`. One writer holds `writer.lock`; readers need no lease. Read only canonical `rb-<run>-<connection>-<generation>-<session>-<firstFrame>.rbg` names (positive decimal numbers and a lowercase, unhyphenated session GUID). Ignore links, `.part` files and unrelated entries. Open with read and delete sharing. A sharing violation can mean publication is still in progress: retry later. A vanished file is unavailable, not a corrupt delta. Pin an open group or handle disappearance between preview and export. Never follow a host-supplied path.
+
+Managed groups use the RBG layout above with version byte `2`. The sequence field is the strictly increasing **journal frame** number; skips are normal. Group membership, not consecutive numbering, defines delta dependency. Validate the digest, dimensions, limits, embedded GUID and first frame before use. Key a frame by group name and frame number. Decode from the group's first record through the requested number, even when the key is outside the selected time range. Return only that record's RGB pixels. A missing record, absent group or invalid chain yields no image. Use UTC ticks for `[start, end)` selection and elapsed ticks within the connection for ordering. A linked journal frame identifies the observation, not host adoption.
+
+Groups seal on a chain break, the record cap, a minute of samples, stop or two idle seconds. A file name alone is not proof of publication: an empty file or a group without a valid trailing digest provides no frames. The writer checks permission after writing the payload, just before appending that digest. On startup it discards interrupted or damaged managed files and rebuilds the time index. It expires a whole group by the minimum UTC timestamp of **all** its records. The reported time range is the minimum and maximum UTC of retained **images** only, or two zeroes if none remain. It does not imply continuous coverage.
+
+The quota includes a 192-byte reservation for replacing `history-v1.bin`: four triples as above, each field a little-endian signed 64-bit integer. These cumulative local summaries survive rotation until clear; they are not per-frame export records. A new grant that keeps recording counts discarded work from the previous grant as a gap. When a replacement needs the old group's space, the writer holds rollback data in memory until the new group seals. An ordinary write failure or revocation restores the displaced groups. Termination during replacement or failure of the restore itself can lose them.
 ### 双向落子的截图确认
 
 `PendingMoveState`（`readboard/Core/Models/SessionState.cs`）拥有请求入队、点击次数、截图观察窗口、整体期限及结果消费的状态转换。已完成但未消费的结果仍占用请求槽位。`SyncSessionCoordinator` 保留锁、worker、等待信号、几何准入及实际点击调用，协议响应仍通过 `HandlePlaceRequest` 返回。

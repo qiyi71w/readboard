@@ -37,6 +37,7 @@ namespace readboard
         private long queuedTimestamp;
         private long verificationStartedTimestamp;
 
+        public bool TimedOut { get; private set; }
         public bool IsPlacementAvailable => phase == Phase.Ready;
         public bool HasCompletedResult => phase == Phase.Completed || phase == Phase.Cancelled;
 
@@ -52,6 +53,7 @@ namespace readboard
             attemptsRemaining = verifyMove
                 ? AppConfig.ResolveMoveVerifyTotalPlacementAttempts(request.MoveVerifyMaxAttempts)
                 : 1;
+            TimedOut = false;
             queuedTimestamp = clock.GetTimestamp();
             phase = Phase.Ready;
             return true;
@@ -62,7 +64,7 @@ namespace readboard
             request = null;
             if (!IsPlacementAvailable)
                 return false;
-            if (attemptsRemaining <= 0 || HasTimedOut())
+            if (attemptsRemaining <= 0 || CheckDeadline())
             {
                 Complete(false);
                 return false;
@@ -80,7 +82,7 @@ namespace readboard
                 return;
             if (verifyMove && success && keepSync)
             {
-                if (!HasTimedOut())
+                if (!CheckDeadline())
                 {
                     verificationStartedTimestamp = clock.GetTimestamp();
                     phase = Phase.Confirming;
@@ -91,23 +93,33 @@ namespace readboard
             Complete(success);
         }
 
-        public void Observe(BoardSnapshot snapshot, int boardWidth)
+        public SyncOutcome? Observe(BoardSnapshot snapshot, int boardWidth)
         {
             if (phase != Phase.Confirming)
-                return;
-            if (HasTimedOut())
+                return null;
+            if (CheckDeadline())
+            {
                 Complete(false);
-            else if (IsMoveVisible(snapshot, boardWidth))
+                return SyncOutcome.Timeout;
+            }
+            if (IsMoveVisible(snapshot, boardWidth))
+            {
                 Complete(true);
-            else if (snapshot != null && snapshot.IsValid
+                return SyncOutcome.Visible;
+            }
+            if (snapshot != null && snapshot.IsValid
                 && clock.GetElapsedTime(verificationStartedTimestamp) >= VerificationWindow)
             {
                 // Elapsed time alone never authorizes another physical attempt.
                 if (attemptsRemaining <= 0)
+                {
                     Complete(false);
-                else
-                    phase = Phase.Ready;
+                    return SyncOutcome.Absent;
+                }
+                phase = Phase.Ready;
+                return SyncOutcome.Retry;
             }
+            return SyncOutcome.Waiting;
         }
 
         public void Cancel()
@@ -121,7 +133,7 @@ namespace readboard
         {
             if (!keepSync)
                 Cancel();
-            if ((phase == Phase.Ready || phase == Phase.Confirming) && HasTimedOut())
+            if ((phase == Phase.Ready || phase == Phase.Confirming) && CheckDeadline())
                 Complete(false);
             if (HasCompletedResult)
             {
@@ -140,9 +152,10 @@ namespace readboard
             return false;
         }
 
-        private bool HasTimedOut()
+        private bool CheckDeadline()
         {
-            return verifyMove && clock.GetElapsedTime(queuedTimestamp) >= ConfirmationTimeout;
+            TimedOut = verifyMove && clock.GetElapsedTime(queuedTimestamp) >= ConfirmationTimeout;
+            return TimedOut;
         }
 
         private bool IsMoveVisible(BoardSnapshot snapshot, int boardWidth)

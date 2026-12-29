@@ -28,7 +28,7 @@ namespace Readboard.VerificationTests.Diagnostics
                 string recognitionText = File.ReadAllText(Path.Combine(eventDirectory, "recognition.txt"));
                 Assert.Contains("\"EventName\":\"recognition-success\"", metadataJson);
                 Assert.Contains("\"LastMoveSource\":\"foxCornerFlip\"", metadataJson);
-                Assert.Contains("payload=XO.", recognitionText);
+                Assert.DoesNotContain("payload=", recognitionText);
                 Assert.Contains("lastMoveSource=foxCornerFlip", recognitionText);
                 Assert.Contains("recognition-success", File.ReadAllText(Path.Combine(workspace.RootPath, "debug.log")));
             }
@@ -101,7 +101,7 @@ namespace Readboard.VerificationTests.Diagnostics
                 string eventDirectory = Assert.Single(Directory.GetDirectories(workspace.RootPath));
                 Assert.False(File.Exists(Path.Combine(eventDirectory, "frame.png")));
                 Assert.Contains("\"EventName\":\"capture-failure\"", File.ReadAllText(Path.Combine(eventDirectory, "metadata.json")));
-                Assert.Contains("Capture failed.", File.ReadAllText(Path.Combine(workspace.RootPath, "debug.log")));
+                Assert.Contains("failure=failed", File.ReadAllText(Path.Combine(workspace.RootPath, "debug.log")));
             }
         }
 
@@ -147,7 +147,7 @@ namespace Readboard.VerificationTests.Diagnostics
                 Assert.Contains("placement-failure", debugLog);
                 Assert.Contains("placement=1,2", debugLog);
                 Assert.Contains("client=113,159", debugLog);
-                Assert.Contains("PostMessage placement failed.", debugLog);
+                Assert.Contains("failure=post-message-failed", debugLog);
             }
         }
 

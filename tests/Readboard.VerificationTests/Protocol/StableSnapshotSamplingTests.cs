@@ -6,6 +6,9 @@ using System.Threading;
 using Xunit;
 using readboard;
 using Readboard.VerificationTests.Support;
+using Readboard.VerificationTests.Logging;
+using System.Linq;
+using System.Text.Json;
 
 namespace Readboard.VerificationTests.Protocol
 {
@@ -312,6 +315,60 @@ namespace Readboard.VerificationTests.Protocol
         }
 
         [Fact]
+        public void NegotiatedHeadersMatchOnlySentFramesAcrossFailuresAndStableConfirmation()
+        {
+            var fs = new MemoryLoggingFileSystem();
+            var options = LoggingHarness.Contract(true);
+            using var logs = LoggingHarness.Start(options, fs);
+            var transport = new RecordingTransport();
+            using var coordinator = new SyncSessionCoordinator(transport, new LegacyProtocolAdapter());
+            coordinator.AttachLoggingHandshake(new LoggingHandshakeController(options, logs, coordinator.SendLine));
+            var host = new TestSyncCoordinatorHost(CreateSnapshot(SyncMode.Foreground, IntPtr.Zero));
+            var samples = new DeterministicSampleController();
+            samples.CaptureFactory = step => step == 2
+                ? BoardCaptureResult.CreateFailure(BoardCaptureFailureKind.WindowUnavailable, "PRIVATE_MARK")
+                : BoardCaptureResult.CreateSuccess(CreateFrame(), CapturePathKind.PixelBuffer);
+            samples.RecognitionFactory = step => step == 3
+                ? BoardRecognitionResult.CreateFailure(BoardRecognitionFailureKind.InvalidBoardArea, "PRIVATE_MARK")
+                : Create3x3Result(CreateGenericTargetBoard(), LastMoveSource.Deviation);
+            samples.ArmGate(6);
+            coordinator.AttachRuntime(CreateRuntime(host, samples, samples));
+            coordinator.Start();
+            coordinator.NotifyReady(false);
+            transport.Emit("readboardJournalOpen " + options.ProcessSessionId + " current");
+            string ready = transport.SentLines.Last();
+            transport.Emit(ready.Replace("Ready", "Accept"));
+            Assert.True(coordinator.TryStartKeepSync());
+            try
+            {
+                samples.WaitForStepStarted(6);
+                string prefix = "readboardJournalFrame " + logs.Run + " 1 ";
+                Assert.Equal(new[] { prefix + "2", prefix + "5" }, transport.SentLines.Where(line => line.StartsWith(prefix)));
+                Assert.Equal(2, transport.CountLines("end"));
+                logs.Drain();
+                string text = fs.ReadAllText(Assert.Single(fs.ListFiles(Path.Combine(logs.LogRoot, "journal-v1"))));
+                Assert.DoesNotContain("PRIVATE_MARK", text);
+                var records = text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+                JsonElement Stage(int number, string stage) => Assert.Single(records, r =>
+                    r.GetProperty("frame").GetInt32() == number && r.GetProperty("event").GetProperty("sync")
+                    .GetProperty("stage").GetString() == stage).GetProperty("event").GetProperty("sync");
+                Assert.Equal("prime", Stage(1, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal("sent", Stage(2, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal(2, Stage(3, "capture").GetProperty("failure").GetInt32());
+                Assert.Equal(3, Stage(4, "recognition").GetProperty("failure").GetInt32());
+                Assert.Equal(0, Stage(5, "recognition").GetProperty("changes").GetInt32());
+                Assert.Equal("deviation", Stage(5, "recognition").GetProperty("source").GetString());
+                Assert.Equal("stable_sent", Stage(5, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal("unchanged", Stage(6, "dispatch").GetProperty("outcome").GetString());
+            }
+            finally
+            {
+                coordinator.StopSyncSession();
+                samples.ReleaseAll();
+            }
+        }
+        [Fact]
         public void KeepSync_InvalidOrFailedRecognition_DoesNotConfirmOrEmit()
         {
             RecordingTransport transport = new RecordingTransport();
@@ -352,8 +409,10 @@ namespace Readboard.VerificationTests.Protocol
             }
         }
 
-        [Fact]
-        public void KeepSync_PlatformChangeWhileCaptureGated_DiscardsOldSampleAndPreservesNewConfirmation()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void KeepSync_PlatformChangeDiscardsOldSampleAndPreservesNewConfirmation(bool afterRecognition)
         {
             RecordingTransport transport = new RecordingTransport();
             SyncSessionCoordinator coordinator = new SyncSessionCoordinator(transport, new LegacyProtocolAdapter());
@@ -361,6 +420,13 @@ namespace Readboard.VerificationTests.Protocol
             SyncCoordinatorHostSnapshot snapshot = CreateSnapshot(SyncMode.Foreground, IntPtr.Zero);
             TestSyncCoordinatorHost host = new TestSyncCoordinatorHost(snapshot);
 
+            var fs = new MemoryLoggingFileSystem();
+            using var logs = LoggingHarness.AttachJournal(coordinator, fs);
+            void SwitchPlatform()
+            {
+                coordinator.SetSyncPlatform("fox");
+                coordinator.SetFoxWindowContext(FoxWindowContext.Unknown());
+            }
             BoardRecognitionResult genericResult = Create3x3Result(CreateGenericTargetBoard());
             BoardRecognitionResult foxResult = Create3x3Result(CreateFoxTargetBoard());
 
@@ -378,9 +444,10 @@ namespace Readboard.VerificationTests.Protocol
                 transport.WaitForBatchCount(1);
                 controller.WaitForStepStarted(2);
 
-                // Change platform while worker is gated inside capture for step 2.
-                coordinator.SetSyncPlatform("fox");
-                coordinator.SetFoxWindowContext(FoxWindowContext.Unknown());
+                if (afterRecognition)
+                    host.Recognized = SwitchPlatform;
+                else
+                    SwitchPlatform();
 
                 // Release step 2: old sample had stale cache generation and must be discarded.
                 controller.ReleaseStep(2);
@@ -397,6 +464,10 @@ namespace Readboard.VerificationTests.Protocol
                 Assert.Equal(1, transport.CountLines("syncPlatform generic"));
                 Assert.Equal(2, transport.CountLines("syncPlatform fox"));
                 Assert.Equal(3, transport.CountLines("end"));
+                logs.Drain();
+                var third = SyncJournalTests.Read(fs, "daily").Where(row => row.GetProperty("frame").GetInt64() == 3);
+                Assert.Contains(third, row => row.GetProperty("event").GetProperty("sync")
+                    .GetProperty("outcome").GetString() == "retired");
             }
             finally
             {
@@ -406,6 +477,57 @@ namespace Readboard.VerificationTests.Protocol
             }
         }
 
+        [Fact]
+        public async System.Threading.Tasks.Task ResizeStartsNewObservationBaselineAndKeepsPlacementFrame()
+        {
+            var transport = new RecordingTransport();
+            using var coordinator = new SyncSessionCoordinator(transport, new LegacyProtocolAdapter());
+            coordinator.SetSyncBoth(true);
+            var fs = new MemoryLoggingFileSystem();
+            using var logs = LoggingHarness.AttachJournal(coordinator, fs);
+            var host = new TestSyncCoordinatorHost(CreateSnapshot(SyncMode.Foreground, IntPtr.Zero));
+            var samples = new DeterministicSampleController();
+            samples.ArmGate(2);
+            samples.ArmGate(4);
+            samples.RecognitionFactory = step =>
+            {
+                var result = Create3x3Result(step < 2 ? CreateGenericTargetBoard() : CreateAlternateTargetBoard());
+                if (step >= 2)
+                    result.Viewport.ScreenBounds = result.Viewport.SourceBounds = new PixelRect(0, 0, 60, 60);
+                return result;
+            };
+            coordinator.AttachRuntime(CreateRuntime(host, samples, samples));
+            Assert.True(coordinator.TryStartKeepSync());
+            try
+            {
+                samples.WaitForStepStarted(2);
+                var move = System.Threading.Tasks.Task.Run(() => coordinator.HandlePlaceRequest(
+                    new MoveRequest { X = 1, Y = 1, VerifyMove = false }));
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    logs.Drain();
+                    return SyncJournalTests.Read(fs, "daily").Any(row => row.GetProperty("event").GetProperty("sync")
+                        .GetProperty("stage").GetString() == "pending");
+                }, VerificationCompletion.WatchdogTimeout));
+                samples.ReleaseStep(2);
+                samples.WaitForStepStarted(4);
+                Assert.True((await VerificationCompletion.WaitAsync(move, "Placement did not finish")).Success);
+                logs.Drain();
+                var rows = SyncJournalTests.Read(fs, "daily");
+                JsonElement Stage(long frame, string stage) => Assert.Single(rows, row =>
+                    row.GetProperty("frame").GetInt64() == frame && row.GetProperty("event").GetProperty("sync")
+                        .GetProperty("stage").GetString() == stage).GetProperty("event").GetProperty("sync");
+                Assert.Equal(-1, Stage(3, "recognition").GetProperty("changes").GetInt32());
+                Assert.Equal("ok", Stage(3, "attempt").GetProperty("outcome").GetString());
+                Assert.Equal(0, Stage(4, "recognition").GetProperty("changes").GetInt32());
+            }
+            finally
+            {
+                coordinator.StopSyncSession();
+                samples.ReleaseAll();
+                VerificationCompletion.Wait(host.KeepStopped, "Keep sync did not stop.");
+            }
+        }
         [Fact]
         public void KeepSync_RepeatedSamePlatform_DoesNotResetConfirmationState()
         {
@@ -743,7 +865,12 @@ namespace Readboard.VerificationTests.Protocol
                 SyncCachesReset.Set();
             }
 
-            public void OnBoardSnapshotRecognized(BoardSnapshot snapshot, TimeSpan duration, long observationGeneration) { }
+            public Action Recognized { get; set; }
+            public void OnBoardSnapshotRecognized(BoardSnapshot snapshot, TimeSpan duration, long observationGeneration)
+            {
+                Recognized?.Invoke();
+                Recognized = null;
+            }
             public void ShowMissingSyncSourceMessage() { }
             public void ShowRecognitionFailureMessage() { }
             public void MinimizeWindow() { }

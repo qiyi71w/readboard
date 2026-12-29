@@ -89,7 +89,9 @@ namespace readboard
         DateTime GetLastWriteUtc(string path);
         bool TryReadAllBytes(string path, out byte[] bytes);
         bool TryWriteAllBytes(string path, byte[] bytes);
-        bool TryAppend(string path, byte[] bytes);
+        bool TryAppend(string path, ReadOnlySpan<byte> bytes);
+        bool TryTruncate(string path, long length);
+        bool StartsWith(string path, ReadOnlySpan<byte> prefix);
         bool TryMove(string sourcePath, string destinationPath);
         bool TryDelete(string path);
         bool TryCreateGzip(string sourcePath, string destinationPath);
@@ -200,12 +202,10 @@ namespace readboard
             }
         }
 
-        public bool TryAppend(string path, byte[] bytes)
+        public bool TryAppend(string path, ReadOnlySpan<byte> bytes)
         {
             try
             {
-                if (bytes == null)
-                    return false;
                 string directory = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
@@ -215,7 +215,7 @@ namespace readboard
                     FileAccess.Write,
                     FileShare.ReadWrite))
                 {
-                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Write(bytes);
                 }
                 return true;
             }
@@ -225,6 +225,28 @@ namespace readboard
             }
         }
 
+        public bool TryTruncate(string path, long length)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (stream.Length > length)
+                    stream.SetLength(length);
+                return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        public bool StartsWith(string path, ReadOnlySpan<byte> prefix)
+        {
+            using var stream = File.OpenRead(path);
+            Span<byte> bytes = stackalloc byte[prefix.Length];
+            return stream.ReadAtLeast(bytes, bytes.Length, false) == bytes.Length && bytes.SequenceEqual(prefix);
+        }
+
         public bool TryMove(string sourcePath, string destinationPath)
         {
             try
@@ -232,8 +254,6 @@ namespace readboard
                 string directory = Path.GetDirectoryName(destinationPath);
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
-                if (File.Exists(destinationPath))
-                    File.Delete(destinationPath);
                 File.Move(sourcePath, destinationPath);
                 return true;
             }

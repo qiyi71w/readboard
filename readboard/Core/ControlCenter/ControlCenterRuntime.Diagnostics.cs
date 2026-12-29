@@ -23,13 +23,11 @@ namespace readboard
                 return;
             context = context ?? FoxWindowContext.Unknown();
             fields["windowRevision"] = LoggingField.Safe(diagnosticWindowRevision);
-            fields["hwnd"] = LoggingField.Safe(observedWindowHandle.ToInt64().ToString("X"));
-            fields["kind"] = LoggingField.Safe(context.Kind.ToString());
-            fields["roomState"] = LoggingField.Safe(context.LiveRoomState.ToString());
-            fields["room"] = LoggingField.Tagged(context.RoomToken, LoggingPrivacy.UserText);
-            fields["platform"] = LoggingField.Safe(preferences.Platform.ToString());
+            fields["kind"] = LoggingField.Safe(context.Kind);
+            fields["roomState"] = LoggingField.Safe(context.LiveRoomState);
+            fields["platform"] = LoggingField.Safe(preferences.Platform);
             fields["autoPlayEnabled"] = LoggingField.Safe(sessionState.AutoPlayEnabled);
-            fields["selectedMode"] = LoggingField.Safe(sessionState.SelectedAutoPlayColorMode.ToString());
+            fields["selectedMode"] = LoggingField.Safe(sessionState.SelectedAutoPlayColorMode);
             fields["keepSync"] = LoggingField.Safe(coordinator.KeepSync);
             fields["twoWaySync"] = LoggingField.Safe(preferences.TwoWaySync);
             logging.Write(new LoggingRecord
@@ -53,11 +51,9 @@ namespace readboard
             previous = previous ?? FoxWindowContext.Unknown();
             RecordAutoPlayDiagnostic("fox.autoplay.window", next, new Dictionary<string, LoggingField>
             {
-                ["previousHwnd"] = LoggingField.Safe(observedWindowHandle.ToInt64().ToString("X")),
-                ["nextHwnd"] = LoggingField.Safe(facts.Handle.ToInt64().ToString("X")),
                 ["bindingInvalidated"] = LoggingField.Safe(facts.BindingInvalidated),
-                ["previousKind"] = LoggingField.Safe(previous.Kind.ToString()),
-                ["previousState"] = LoggingField.Safe(previous.LiveRoomState.ToString()),
+                ["previousKind"] = LoggingField.Safe(previous.Kind),
+                ["previousState"] = LoggingField.Safe(previous.LiveRoomState),
                 ["roomChanged"] = LoggingField.Safe(!string.Equals(previous.RoomToken, next.RoomToken, StringComparison.Ordinal))
             });
         }
@@ -79,12 +75,11 @@ namespace readboard
                 ["forced"] = LoggingField.Safe(force),
                 ["cacheKnown"] = LoggingField.Safe(liveRecognition.CurrentResolution.IsKnown),
                 ["cachedColor"] = LoggingField.Safe(liveRecognition.CurrentResolution.PlayColor),
-                ["cachedStatus"] = LoggingField.Safe(liveRecognition.CurrentResolution.Status.ToString()),
+                ["cachedStatus"] = LoggingField.Safe(liveRecognition.CurrentResolution.Status),
                 ["observedColor"] = LoggingField.Safe(observed.PlayColor),
-                ["observedStatus"] = LoggingField.Safe(observed.Status.ToString()),
+                ["observedStatus"] = LoggingField.Safe(observed.Status),
                 ["playerCount"] = LoggingField.Safe(reading.Players.Count),
-                ["identityConfigured"] = LoggingField.Safe(!string.IsNullOrWhiteSpace(identity)),
-                ["reader"] = LoggingField.Safe(reading.Diagnostic)
+                ["identityConfigured"] = LoggingField.Safe(!string.IsNullOrWhiteSpace(identity))
             });
         }
 
@@ -97,8 +92,7 @@ namespace readboard
                 {
                     ["canSend"] = LoggingField.Safe(snapshot.CanSendAutoPlayCommand(coordinator.KeepSync)),
                     ["color"] = LoggingField.Safe(snapshot.PlayColor),
-                    ["status"] = LoggingField.Safe(snapshot.AutoPlayColorResolution == null
-                        ? "none" : snapshot.AutoPlayColorResolution.Status.ToString())
+                    ["status"] = LoggingField.Safe(snapshot.AutoPlayColorResolution?.Status)
                 });
         }
     }

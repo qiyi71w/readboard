@@ -21,6 +21,7 @@ namespace readboard
             get { return Volatile.Read(ref dropCount); }
         }
 
+        public void NoteFailed(int count) => Interlocked.Add(ref dropCount, count);
         public static bool IsHighPriority(LogLevel level)
         {
             return level >= LogLevel.Warning;

@@ -12,10 +12,46 @@ namespace Readboard.VerificationTests.Logging
     public sealed class LoggingRuntimeWriterTests
     {
         [Fact]
+        public void LogsProjectInputsBeforeEnqueueAndDoNotAppendToOlderFiles()
+        {
+            var fs = new MemoryLoggingFileSystem();
+            string path = Path.Combine(LoggingHarness.ContractRoot, "app.log");
+            fs.TryWriteAllBytes(path, Encoding.UTF8.GetBytes("OLD_MARK"));
+            LaunchOptions options = LoggingHarness.Contract(diagnostics: true);
+            options.HostSessionId = "HOST_MARK";
+            using var runtime = LoggingHarness.Start(options, fs);
+            var input = new LoggingRecord
+            {
+                Level = LogLevel.Warning, EventId = "fox.autoplay.request", Module = "MODULE_MARK",
+                CorrelationId = "ID_MARK", HostSessionId = "ID_MARK", ProcessSessionId = "PROCESS_MARK",
+                Exception = new IOException("Cookie: PRIVATE_MARK\nplay>WIRE_MARK"),
+                Fields = new System.Collections.Generic.Dictionary<string, LoggingField>()
+                {
+                    ["room"] = LoggingField.Tagged("ROOM_MARK", LoggingPrivacy.UserText),
+                    ["reader"] = LoggingField.Safe("NICK_MARK"),
+                    ["canSend"] = LoggingField.Safe(true)
+                }
+            };
+            runtime.Write(input);
+            input.Fields["canSend"].Value = "MUTATION_MARK";
+            runtime.WriteSemantic(SemanticMessage.CreateLogWithDiagnostic("WARN", "KEY_MARK", "DETAIL_MARK", "ARG_MARK"), "ui");
+            runtime.RecordCrash(input.Exception, "KIND_MARK");
+            runtime.Drain();
+            string app = fs.ReadAllText(path);
+            string crash = fs.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "crash.log"));
+            Assert.DoesNotContain("_MARK", app + crash);
+            Assert.Contains("\"canSend\":{\"value\":true", app);
+            Assert.Contains("fox.autoplay.request", crash);
+            Assert.Contains("io", crash);
+            Assert.Contains(LoggingHarness.ProcessSessionId, crash);
+        }
+        [Fact]
         public void BoundedQueue_DropsLowPriorityWithoutBlockingProducer()
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();
             fileSystem.BlockAppend = new ManualResetEventSlim(false);
+            using var entered = new ManualResetEventSlim(false);
+            fileSystem.AppendEntered = entered;
             using (LoggingRuntime runtime = LoggingHarness.Start(
                 LoggingHarness.Contract(),
                 fileSystem,
@@ -23,6 +59,8 @@ namespace Readboard.VerificationTests.Logging
             {
                 try
                 {
+                    runtime.Write(new LoggingRecord { EventId = "runtime.noise", Stream = LoggingStreams.App });
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
                     for (int i = 0; i < LoggingLimits.QueueCapacity + 64; i++)
                     {
                         runtime.Write(new LoggingRecord
@@ -39,6 +77,7 @@ namespace Readboard.VerificationTests.Logging
                 }
                 finally
                 {
+                    fileSystem.AppendEntered = null;
                     fileSystem.BlockAppend.Set();
                 }
             }
@@ -62,19 +101,19 @@ namespace Readboard.VerificationTests.Logging
                 runtime.Write(new LoggingRecord
                 {
                     Level = LogLevel.Warning,
-                    EventId = "runtime.kept",
+                    EventId = "fox.autoplay.request",
                     Stream = LoggingStreams.App
                 });
 
                 Assert.Equal(1, runtime.Observe().DropCount);
                 runtime.Drain();
                 string text = fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "app.log"));
-                Assert.Contains("runtime.kept", text);
+                Assert.Contains("fox.autoplay.request", text);
             }
         }
 
         [Fact]
-        public void Crash_WritesDirectlyAndKeepsFixedTail()
+        public void FatalCrashKeepsFixedTailBeforeTermination()
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();
             bool terminated = false;
@@ -88,7 +127,7 @@ namespace Readboard.VerificationTests.Logging
                     runtime.Write(new LoggingRecord
                     {
                         Level = LogLevel.Information,
-                        EventId = "runtime.item." + i,
+                        EventId = i == 0 ? "WebView_hostConnected" : "WebView_boardSent",
                         Stream = LoggingStreams.App
                     });
                 }
@@ -102,10 +141,10 @@ namespace Readboard.VerificationTests.Logging
                 string crash = fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "crash.log"));
                 Assert.Contains("runtime.unhandled", crash);
                 Assert.Contains("\"stream\":\"crash\"", crash);
-                Assert.Contains("play>redacted", crash);
+                Assert.Contains("invalid-operation", crash);
                 Assert.DoesNotContain("secret-payload", crash);
-                Assert.Contains("\"eventId\":\"runtime.item.299\"", crash);
-                Assert.DoesNotContain("\"eventId\":\"runtime.item.0\"", crash);
+                Assert.Contains("\"eventId\":\"WebView_boardSent\"", crash);
+                Assert.DoesNotContain("\"eventId\":\"WebView_hostConnected\"", crash);
             }
         }
 
@@ -126,6 +165,66 @@ namespace Readboard.VerificationTests.Logging
             }
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async System.Threading.Tasks.Task BlockedCrashSinkCannotHoldTermination(bool ui)
+        {
+            using var entered = new ManualResetEventSlim();
+            using var terminated = new ManualResetEventSlim();
+            using var released = new ManualResetEventSlim();
+            var fs = new MemoryLoggingFileSystem { AppendEntered = entered, BlockAppend = released };
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(), fs, terminate: terminated.Set);
+            var callback = System.Threading.Tasks.Task.Run(() =>
+            {
+                if (ui)
+                    runtime.HandleThreadException(new IOException());
+                else
+                    runtime.HandleUnhandledException(new IOException(), true);
+            });
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+                Assert.True(terminated.Wait(TimeSpan.FromSeconds(2)));
+            }
+            finally
+            {
+                released.Set();
+                await callback;
+            }
+        }
+
+        [Theory]
+        [InlineData("app")]
+        [InlineData("trace")]
+        public void PartialBatchCountsOnlyLostLinesAndRecoveryIsReadable(string stream)
+        {
+            var fs = new MemoryLoggingFileSystem();
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(true), fs);
+            runtime.ApplySet(new LoggingSetRequest { Trace = LoggingToggle.On });
+            void Put(string name) => runtime.Write(new LoggingRecord
+            {
+                Stream = stream, Level = LogLevel.Information, EventId = name
+            });
+            string path = Path.Combine(runtime.LogRoot, stream + ".log");
+            Put("WebView_hostConnected");
+            runtime.Drain();
+            fs.PartialAppendBytes = (int)fs.GetLength(path) + 13;
+            Put("WebView_hostConnected");
+            Put("WebView_boardSent");
+            Put("WebView_boardSent");
+            runtime.Drain();
+            Assert.Equal(2, runtime.Observe().DropCount);
+            Assert.Equal(LoggingFailureReason.WriterFault, runtime.Observe().Reason);
+            Put("WebView_hostReadyLog");
+            runtime.Drain();
+            Assert.Equal(LoggingPersistenceHealth.Healthy, runtime.Observe().Persistence);
+            string[] lines = fs.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(3, lines.Length);
+            Assert.Equal("WebView_hostReadyLog", System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(lines[2])
+                .GetProperty("eventId").GetString());
+        }
+
         [Fact]
         public void Rolling_ArchivesGzipAndEnforcesAgeAndClassCap()
         {
@@ -135,10 +234,10 @@ namespace Readboard.VerificationTests.Logging
             {
                 string active = Path.Combine(LoggingHarness.ContractRoot, "app.log");
                 string archive = Path.Combine(LoggingHarness.ContractRoot, "archive");
-                runtime.Write(new LoggingRecord { Level = LogLevel.Information, EventId = "before-roll", Stream = LoggingStreams.App });
+                runtime.Write(new LoggingRecord { Level = LogLevel.Information, EventId = "WebView_hostConnected", Stream = LoggingStreams.App });
                 runtime.Drain();
                 fileSystem.SetReportedLength(active, LoggingLimits.RollBytes);
-                runtime.Write(new LoggingRecord { Level = LogLevel.Information, EventId = "after-roll", Stream = LoggingStreams.App });
+                runtime.Write(new LoggingRecord { Level = LogLevel.Information, EventId = "WebView_hostReadyLog", Stream = LoggingStreams.App });
                 runtime.Drain();
 
                 string[] archives = new System.Collections.Generic.List<string>(fileSystem.ListFiles(archive)).ToArray();
@@ -153,17 +252,17 @@ namespace Readboard.VerificationTests.Logging
                 using (MemoryStream output = new MemoryStream())
                 {
                     gzip.CopyTo(output);
-                    Assert.Contains("before-roll", Encoding.UTF8.GetString(output.ToArray()));
+                    Assert.Contains("WebView_hostConnected", Encoding.UTF8.GetString(output.ToArray()));
                 }
-                Assert.Contains("after-roll", fileSystem.ReadAllText(active));
+                Assert.Contains("WebView_hostReadyLog", fileSystem.ReadAllText(active));
 
-                string oldArchive = Path.Combine(archive, "app.20260101T000000Z.log.gz");
+                string oldArchive = Path.Combine(archive, "app.20260101T000000Z-1000000000.log.gz");
                 Assert.True(fileSystem.TryWriteAllBytes(oldArchive, new byte[] { 1, 2, 3 }));
                 fileSystem.SetLastWriteUtc(oldArchive, clock.UtcNow.AddDays(-8));
                 fileSystem.SetReportedLength(oldArchive, 1024);
 
-                string largeOne = Path.Combine(archive, "app.20260820T000000Z.log.gz");
-                string largeTwo = Path.Combine(archive, "app.20260820T010000Z.log.gz");
+                string largeOne = Path.Combine(archive, "app.20260820T000000Z-1000000000.log.gz");
+                string largeTwo = Path.Combine(archive, "app.20260820T010000Z-1000000000.log.gz");
                 Assert.True(fileSystem.TryWriteAllBytes(largeOne, new byte[] { 4 }));
                 Assert.True(fileSystem.TryWriteAllBytes(largeTwo, new byte[] { 5 }));
                 fileSystem.SetLastWriteUtc(largeOne, clock.UtcNow.AddHours(-3));
@@ -207,7 +306,7 @@ namespace Readboard.VerificationTests.Logging
                 runtime.WriteDiagnostic(new LoggingRecord
                 {
                     Level = LogLevel.Information,
-                    EventId = "diagnostic.snapshot",
+                    EventId = "fox.autoplay.window",
                     Stream = LoggingStreams.App
                 });
                 runtime.Write(new LoggingRecord
@@ -218,7 +317,7 @@ namespace Readboard.VerificationTests.Logging
                 });
                 runtime.Drain();
                 string app = fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "app.log"));
-                Assert.Contains("diagnostic.snapshot", app);
+                Assert.Contains("fox.autoplay.window", app);
                 Assert.False(fileSystem.FileExists(Path.Combine(LoggingHarness.ContractRoot, "trace.log")));
             }
         }
@@ -232,21 +331,21 @@ namespace Readboard.VerificationTests.Logging
                 runtime.Write(new LoggingRecord
                 {
                     Level = LogLevel.Information,
-                    EventId = "runtime.keep",
+                    EventId = "WebView_hostConnected",
                     Stream = LoggingStreams.App
                 });
                 runtime.WriteDiagnostic(new LoggingRecord
                 {
                     Level = LogLevel.Information,
-                    EventId = "diagnostic.skip",
+                    EventId = "fox.autoplay.window",
                     Stream = LoggingStreams.App
                 });
                 runtime.RecordCrash(new InvalidOperationException("crash"), "unhandled");
                 runtime.Drain();
 
                 string app = fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "app.log"));
-                Assert.Contains("runtime.keep", app);
-                Assert.DoesNotContain("diagnostic.skip", app);
+                Assert.Contains("WebView_hostConnected", app);
+                Assert.DoesNotContain("fox.autoplay.window", app);
                 Assert.Contains("runtime.unhandled", fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "crash.log")));
                 Assert.Equal(LoggingToggle.Off, runtime.Observe().Trace);
             }
@@ -259,12 +358,12 @@ namespace Readboard.VerificationTests.Logging
             using (LoggingRuntime runtime = LoggingHarness.Start(LoggingHarness.Contract(), fileSystem))
             {
                 runtime.WriteSemantic(
-                    SemanticMessage.CreateLogWithDiagnostic("WARN", "test.range", "disk full", 20, 255),
+                    SemanticMessage.CreateLogWithDiagnostic("WARN", "WebView_hostReadyLog", "disk full", 20, 255),
                     "ui");
                 runtime.Drain();
                 string app = fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "app.log"));
-                Assert.Contains("\"key\":\"test.range\"", app);
-                Assert.Contains("\"privacy\":\"userText\"", app);
+                Assert.Contains("\"key\":\"WebView_hostReadyLog\"", app);
+                Assert.DoesNotContain("disk full", app);
                 Assert.DoesNotContain("Enter an integer", app);
                 Assert.False(fileSystem.DirectoryExists(Path.Combine(LoggingHarness.ContractRoot, "capture")));
             }
@@ -304,12 +403,12 @@ namespace Readboard.VerificationTests.Logging
                 runtime.Write(new LoggingRecord
                 {
                     Level = LogLevel.Information,
-                    EventId = "legacy.event",
+                    EventId = "WebView_hostConnected",
                     Stream = LoggingStreams.App
                 });
                 runtime.Drain();
                 Assert.Contains(
-                    "legacy.event",
+                    "WebView_hostConnected",
                     fileSystem.ReadAllText(Path.Combine(runtime.LogRoot, "app.log")));
                 Assert.False(fileSystem.HasPathPrefix(LoggingHarness.ContractRoot));
             }

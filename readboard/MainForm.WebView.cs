@@ -192,7 +192,7 @@ namespace readboard
             }
             catch (Exception exception)
             {
-                Trace.TraceError(exception.ToString());
+                Trace.TraceError(LoggingProjection.Failure(exception));
                 MessageBox.Show(
                     this,
                     getLangStr("WebViewRuntime_openDownloadFailed"),

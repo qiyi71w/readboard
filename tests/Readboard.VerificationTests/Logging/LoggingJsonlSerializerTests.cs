@@ -26,7 +26,7 @@ namespace Readboard.VerificationTests.Logging
                 Assert.Equal("app", root.GetProperty("stream").GetString());
                 Assert.Equal("sync.frame.accepted", root.GetProperty("eventId").GetString());
                 Assert.Equal("recognition", root.GetProperty("module").GetString());
-                AssertTagged(root.GetProperty("hostSessionId"), "dGVzdEhvc3RTZXNzaW9u", "sessionId");
+                Assert.False(root.TryGetProperty("hostSessionId", out _));
                 AssertTagged(root.GetProperty("processSessionId"), "dGVzdFByb2Nlc3NJRA", "sessionId");
                 Assert.Equal(19, root.GetProperty("fields").GetProperty("boardSize").GetProperty("value").GetInt32());
                 Assert.Equal("safe", root.GetProperty("fields").GetProperty("boardSize").GetProperty("privacy").GetString());
@@ -78,8 +78,8 @@ namespace Readboard.VerificationTests.Logging
             Assert.DoesNotContain("hunter2", line);
             Assert.DoesNotContain("abc", line);
             Assert.DoesNotContain("XYZ", line);
-            Assert.Contains("cookie=redacted", line);
-            JsonElement exception = JsonDocument.Parse(line).RootElement.GetProperty("fields").GetProperty("exception");
+            Assert.Contains("invalid-operation", line);
+            JsonElement exception = JsonDocument.Parse(line).RootElement.GetProperty("fields").GetProperty("failure");
             Assert.True(exception.GetProperty("value").GetString().Length <= LoggingLimits.MaxExceptionChars);
             Assert.Equal("safe", exception.GetProperty("privacy").GetString());
         }
@@ -92,7 +92,7 @@ namespace Readboard.VerificationTests.Logging
 
             string line;
             Assert.True(LoggingJsonlSerializer.TrySerialize(record, out line));
-            Assert.Contains("authorization=redacted", line);
+            Assert.Contains("invalid-operation", line);
             Assert.DoesNotContain("abc.secret-token", line);
             Assert.DoesNotContain("Bearer abc", line);
             Assert.DoesNotContain("dXNlcjpwYXNz", line);

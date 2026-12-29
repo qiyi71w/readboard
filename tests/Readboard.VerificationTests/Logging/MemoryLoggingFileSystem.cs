@@ -24,6 +24,8 @@ namespace Readboard.VerificationTests.Logging
         private readonly object sync = new object();
         public bool FailCreateDirectory { get; set; }
         public bool FailAppend { get; set; }
+        public int PartialAppendBytes { get; set; }
+        public int FailNextAppends { get; set; }
         public bool FailGzip { get; set; }
         public bool FailDelete { get; set; }
         public bool FailListFiles { get; set; }
@@ -32,6 +34,7 @@ namespace Readboard.VerificationTests.Logging
         public bool FailWriteAllBytes { get; set; }
         public bool FailWritePng { get; set; }
         public ManualResetEventSlim BlockAppend { get; set; }
+        public ManualResetEventSlim AppendEntered { get; set; }
 
         public bool TryCreateDirectory(string path)
         {
@@ -112,12 +115,24 @@ namespace Readboard.VerificationTests.Logging
             }
         }
 
-        public bool TryAppend(string path, byte[] bytes)
+        public bool TryAppend(string path, ReadOnlySpan<byte> bytes)
         {
-            if (BlockAppend != null)
-                BlockAppend.Wait();
-            if (FailAppend || bytes == null)
+            AppendEntered?.Set();
+            BlockAppend?.Wait();
+            if (FailAppend)
                 return false;
+            if (FailNextAppends > 0)
+            {
+                FailNextAppends--;
+                return false;
+            }
+            if (PartialAppendBytes > 0)
+            {
+                int count = PartialAppendBytes;
+                PartialAppendBytes = 0;
+                TryAppend(path, bytes.Slice(0, count));
+                return false;
+            }
             lock (sync)
             {
                 string normalized = Normalize(path);
@@ -134,7 +149,7 @@ namespace Readboard.VerificationTests.Logging
                 }
                 byte[] next = new byte[file.Content.Length + bytes.Length];
                 Buffer.BlockCopy(file.Content, 0, next, 0, file.Content.Length);
-                Buffer.BlockCopy(bytes, 0, next, file.Content.Length, bytes.Length);
+                bytes.CopyTo(next.AsSpan(file.Content.Length));
                 file.Content = next;
                 if (file.ReportedLength.HasValue)
                     file.ReportedLength = file.ReportedLength.Value + bytes.Length;
@@ -143,6 +158,22 @@ namespace Readboard.VerificationTests.Logging
             }
         }
 
+        public bool TryTruncate(string path, long length)
+        {
+            lock (sync)
+            {
+                if (!files.TryGetValue(Normalize(path), out var file))
+                    return false;
+                if (file.Content.Length > length)
+                    file.Content = file.Content.AsSpan(0, (int)length).ToArray();
+                return true;
+            }
+        }
+
+        public bool StartsWith(string path, ReadOnlySpan<byte> prefix)
+        {
+            return TryReadAllBytes(path, out byte[] bytes) && bytes.AsSpan().StartsWith(prefix);
+        }
         public bool TryMove(string sourcePath, string destinationPath)
         {
             lock (sync)
