@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1213,6 +1215,98 @@ namespace Readboard.VerificationTests.Protocol
             Assert.Null(startException);
             Assert.False(startResult);
             Assert.Equal(new[] { "clearBoard" }, transport.SentLines);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FrameRecordingRejectsRetiredCaptureAndRecognitionAfterRestart(bool blockRecognition)
+        {
+            string directory = Directory.CreateTempSubdirectory().FullName;
+            BoardFrameRecording recording = BoardFrameRecording.StartAuthorized(directory);
+            using SyncSessionCoordinator coordinator = new(new RecordingTransport(), new LegacyProtocolAdapter());
+            var snapshot = (SyncCoordinatorHostSnapshot)CreateSnapshot(typeof(SyncCoordinatorHostSnapshot), SyncMode.Foreground, IntPtr.Zero);
+            snapshot.SampleIntervalMs = 1000;
+            var frame = CreateFrame();
+            frame.PixelBuffer = new PixelBuffer { Width = 190, Height = 190, Stride = 570, Pixels = new byte[190 * 570] };
+            var capture = new ScriptedBlockingCaptureService(frame, blockRecognition ? 0 : 2, false);
+            var recognition = new ScriptedBlockingRecognitionService(CreateResult("re=foreground"), blockRecognition ? 2 : 0);
+            coordinator.AttachRuntime(new SyncSessionRuntimeDependencies
+            {
+                Host = new WebViewHostRecorder { Snapshot = snapshot },
+                CaptureService = capture,
+                RecognitionService = recognition,
+                PlacementService = new PassivePlacementService(),
+                OverlayService = new PassiveOverlayService(),
+                FrameRecording = recording
+            });
+            try
+            {
+                Assert.True(coordinator.TryStartKeepSync());
+                Thread stale = ReadWorkerThread(coordinator, "keepSyncThread");
+                VerificationCompletion.Wait(blockRecognition ? recognition.BlockedRecognizeStarted : capture.BlockedCaptureStarted,
+                    "Old worker did not enter the second sample.");
+                coordinator.StopSyncSessionAndClearBoard();
+                Assert.True(coordinator.TryRunOneTimeSync());
+                capture.Release();
+                recognition.Release();
+                VerificationCompletion.Join(stale, "Retired worker did not exit.");
+                await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Recording did not drain.");
+                var frames = Directory.GetFiles(directory, "*.rbg").SelectMany(BoardFrameGroup.Read).ToArray();
+                Assert.Equal(new[] { BoardFrameKind.Key, BoardFrameKind.Repeat }, frames.Select(f => f.Kind));
+            }
+            finally
+            {
+                capture.Release();
+                recognition.Release();
+                coordinator.StopSyncSession();
+                await VerificationCompletion.WaitAsync(recording.RevokeAsync(), "Recording did not exit.");
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FrameRecordingDistinguishesCurrentFailureFromInvalidatedSample(bool resetCaches)
+        {
+            string directory = Directory.CreateTempSubdirectory().FullName;
+            BoardFrameRecording recording = BoardFrameRecording.StartAuthorized(directory);
+            using SyncSessionCoordinator coordinator = new(new RecordingTransport(), new LegacyProtocolAdapter());
+            var capture = new ScriptedBlockingCaptureService(CreateFrame(), 1, true);
+            coordinator.AttachRuntime(new SyncSessionRuntimeDependencies
+            {
+                Host = new WebViewHostRecorder
+                {
+                    Snapshot = (SyncCoordinatorHostSnapshot)CreateSnapshot(typeof(SyncCoordinatorHostSnapshot), SyncMode.Foreground, IntPtr.Zero)
+                },
+                CaptureService = capture,
+                RecognitionService = new LegacyBoardRecognitionService(),
+                PlacementService = new PassivePlacementService(),
+                OverlayService = new PassiveOverlayService(),
+                FrameRecording = recording
+            });
+            try
+            {
+                Task<bool> attempt = Task.Run(coordinator.TryRunOneTimeSync);
+                VerificationCompletion.Wait(capture.BlockedCaptureStarted, "Capture did not start.");
+                if (resetCaches)
+                    coordinator.ResetSyncCaches();
+                capture.Release();
+                Assert.False(await VerificationCompletion.WaitAsync(attempt, "Failed capture did not exit."));
+                await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Recording did not drain.");
+                string[] groups = Directory.GetFiles(directory);
+                if (resetCaches)
+                    Assert.Empty(groups);
+                else
+                    Assert.Equal(BoardFrameKind.Missing, Assert.Single(BoardFrameGroup.Read(Assert.Single(groups))).Kind);
+            }
+            finally
+            {
+                capture.Release();
+                await VerificationCompletion.WaitAsync(recording.RevokeAsync(), "Recording did not exit.");
+                Directory.Delete(directory, recursive: true);
+            }
         }
 
         [Fact]

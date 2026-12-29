@@ -299,7 +299,7 @@ Only a controlled session with explicit permission can attach a `BoardFrameRecor
 
 The recorder uses the RGB pixels already sampled for recognition. Foreground and background selections are already cropped. For a client window, only a resolved board rectangle smaller than the window is eligible. An unavailable board produces a missing record, not an image of the window. Anything covering the selected region can appear in the image.
 
-Read completed `.rbg` files independently. A relative frame reference is the file name plus the record number. Ignore `.part` files. A sequence gap breaks the chain. Each group contains at most 32 records and occupies at most 64 MiB. Drop a damaged group and resume at the next one.
+Read completed `.rbg` files independently. A relative frame reference is the file name plus the record number. Ignore `.part` files. A newly renamed group remains locked for reading until the writer confirms publication. If permission is revoked during the rename, the writer removes the group before releasing its handle. Wait for `RevokeAsync` to complete before acknowledging cleanup. A sequence gap breaks the chain. Each group contains at most 32 records and occupies at most 64 MiB. Drop a damaged group and resume at the next one.
 
 - Little-endian header: `RBG` and version byte `1`, session GUID (16 bytes in .NET byte order), width and height (two 32-bit integers).
 - Records run to the final 32-byte SHA-256 digest of the header and records. Each starts with three signed 64-bit integers (session sequence starting at 1, UTC ticks since 0001-01-01, elapsed ticks since session start; one tick is 100 ns), a kind byte and a signed 32-bit payload length in bytes.

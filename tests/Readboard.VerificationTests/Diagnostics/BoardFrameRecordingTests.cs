@@ -1,8 +1,10 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using readboard;
+using Readboard.VerificationTests.Support;
 using Xunit;
 
 namespace Readboard.VerificationTests.Diagnostics
@@ -109,6 +111,62 @@ namespace Readboard.VerificationTests.Diagnostics
             var saved = Assert.Single(BoardFrameGroup.Read(Assert.Single(Groups)));
             Assert.Equal(BoardFrameKind.Key, saved.Kind);
             Assert.Equal(Board(7).PixelBuffer.Pixels, saved.Pixels.ToArray());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RevocationDuringRenameKeepsOnlyConfirmedGroups(bool pauseAfterMove)
+        {
+            using ManualResetEventSlim paused = new();
+            using ManualResetEventSlim resume = new();
+            int moves = 0;
+            string unconfirmed = null;
+            BoardFrameRecording recording = BoardFrameRecording.StartAuthorized(directory, move: (source, destination) =>
+            {
+                if (++moves == 2)
+                {
+                    unconfirmed = destination;
+                    if (pauseAfterMove)
+                        File.Move(source, destination);
+                    paused.Set();
+                    VerificationCompletion.Wait(resume, "Rename was not released.");
+                    if (pauseAfterMove)
+                        return;
+                }
+                File.Move(source, destination);
+            });
+            try
+            {
+                Assert.True(recording.TryRecord(Board(1), null));
+                Assert.True(recording.TryRecord(null, null));
+                Assert.True(recording.TryRecord(Board(2), null));
+                Assert.True(recording.TryRecord(null, null));
+                VerificationCompletion.Wait(paused, "Second group did not reach rename.");
+                if (pauseAfterMove)
+                {
+                    Assert.True(File.Exists(unconfirmed));
+                    Assert.Throws<IOException>(() => BoardFrameGroup.Read(unconfirmed).ToArray());
+                }
+                Assert.True(recording.TryRecord(Board(3), null));
+                Task revoked = recording.RevokeAsync();
+                Assert.False(recording.TryRecord(Board(4), null));
+                Assert.False(revoked.IsCompleted);
+                resume.Set();
+                await VerificationCompletion.WaitAsync(revoked, "Revocation did not settle pending files.");
+                var confirmed = BoardFrameGroup.Read(Assert.Single(Directory.GetFiles(directory))).First();
+                Assert.Equal(Board(1).PixelBuffer.Pixels, confirmed.Pixels.ToArray());
+                var next = BoardFrameRecording.StartAuthorized(directory);
+                Assert.True(next.TryRecord(Board(5), null));
+                await VerificationCompletion.WaitAsync(next.CompleteAsync(), "New permission did not drain.");
+                var fresh = Assert.Single(Groups.SelectMany(BoardFrameGroup.Read).Where(f => f.Session != confirmed.Session));
+                Assert.Equal(Board(5).PixelBuffer.Pixels, fresh.Pixels.ToArray());
+            }
+            finally
+            {
+                resume.Set();
+                await VerificationCompletion.WaitAsync(recording.RevokeAsync(), "Writer did not exit.");
+            }
         }
 
         [Fact]

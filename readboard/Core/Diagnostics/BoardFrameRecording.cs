@@ -69,6 +69,7 @@ namespace readboard
             new BoundedChannelOptions(Capacity) { SingleReader = true });
         private readonly Guid session = Guid.NewGuid();
         private readonly string directory;
+        private readonly Action<string, string> move;
         private readonly TimeProvider clock;
         private readonly long started;
         private readonly Task worker;
@@ -76,17 +77,19 @@ namespace readboard
         private long number;
         private volatile bool revoked;
 
-        private BoardFrameRecording(string directory, TimeProvider clock)
+        private BoardFrameRecording(string directory, TimeProvider clock, Action<string, string> move)
         {
             this.directory = directory;
+            this.move = move;
             this.clock = clock;
             started = clock.GetTimestamp();
             worker = Task.Run(WriteGroupsAsync);
         }
 
-        public static BoardFrameRecording StartAuthorized(string directory, TimeProvider clock = null)
+        public static BoardFrameRecording StartAuthorized(string directory, TimeProvider clock = null,
+            Action<string, string> move = null)
         {
-            return new BoardFrameRecording(directory, clock ?? TimeProvider.System);
+            return new BoardFrameRecording(directory, clock ?? TimeProvider.System, move ?? File.Move);
         }
 
         public bool TryRecord(BoardFrame frame, BoardViewport recognized, int? selection = null)
@@ -146,21 +149,26 @@ namespace readboard
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, $"{session:N}-{group.FirstNumber:D20}.rbg");
             string staging = path + ".part";
-            FileStream output = new(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            bool published = false;
+            // Windows allows the rename but denies readers until the decision below.
+            // Neither the capture path nor the revoking caller waits on this handle.
+            using FileStream output = new(staging, FileMode.CreateNew, FileAccess.Write, FileShare.Delete);
+            bool moved = false;
             try
             {
-                using (output)
-                    group.WriteTo(output);
-                if (!revoked)
-                {
-                    File.Move(staging, path);
-                    published = true;
-                }
+                group.WriteTo(output);
+                output.Flush();
+                if (revoked)
+                    return;
+                move(staging, path);
+                moved = true;
+                // The volatile read commits this group against RevokeAsync. If revocation
+                // won during the rename, mark only this file for deletion before close.
+                if (revoked)
+                    File.Delete(path);
             }
             finally
             {
-                if (!published)
+                if (!moved)
                     File.Delete(staging);
             }
         }

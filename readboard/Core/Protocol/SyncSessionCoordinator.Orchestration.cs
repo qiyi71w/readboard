@@ -829,17 +829,11 @@ namespace readboard
                 lock (stateLock)
                     cacheGeneration = snapshotCacheGeneration;
                 Stopwatch sampleStopwatch = Stopwatch.StartNew();
-                BoardFrameRecording recording = runtime.FrameRecording;
                 BoardFrame frame = CaptureFrame(runtime, snapshot, isOperationCurrent);
-                if (frame == null)
-                {
-                    recording?.TryRecord(null, null);
-                    return false;
-                }
-
-                BoardRecognitionResult recognition = RecognizeFrame(runtime, snapshot, frame, isOperationCurrent);
-                recording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
-                if (recognition == null)
+                BoardRecognitionResult recognition = frame == null
+                    ? null
+                    : RecognizeFrame(runtime, snapshot, frame, isOperationCurrent);
+                if (recognition == null && runtime.FrameRecording == null)
                     return false;
                 sampleStopwatch.Stop();
 
@@ -857,7 +851,11 @@ namespace readboard
                             DisposeBoardFrame(frame);
                             return false;
                         }
+                        // A current failure is evidence; a retired attempt is not a capture gap.
+                        runtime.FrameRecording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
                     }
+                    if (recognition == null)
+                        return false;
 
                     sample = CompleteRecognizedSample(
                         runtime,
