@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -18,7 +20,6 @@ namespace readboard
     {
         private const int Magic = 0x01474252; // RBG + version 1
         private const int MaxRecords = 32;
-        private static readonly int[] PngOptions = { (int)ImwriteFlags.PngCompression, 1 };
         private const int MaxGroupBytes = 64 * 1024 * 1024;
         private const int Block = 48; // 16 packed RGB pixels
         private const int RecordHeader = 3 * sizeof(long) + 1 + sizeof(int);
@@ -46,7 +47,8 @@ namespace readboard
             else if (Empty)
             {
                 kind = BoardFrameKind.Key;
-                payload = EncodePng(frame);
+                MemoryStream png = EncodePng(frame);
+                payload = png.GetBuffer().AsSpan(0, (int)png.Length);
                 keyBytes = payload.Length;
             }
             else
@@ -91,14 +93,25 @@ namespace readboard
             destination.Write(SHA256.HashData(bytes));
         }
 
-        private static byte[] EncodePng(RecordedFrame frame)
+        private static MemoryStream EncodePng(RecordedFrame frame)
         {
-            var bounds = frame.Region.Source;
-            using Mat rgb = Mat.FromPixelData(bounds.Height, bounds.Width, MatType.CV_8UC3, frame.Pixels);
-            using Mat bgr = new();
-            Cv2.CvtColor(rgb, bgr, ColorConversionCodes.RGB2BGR);
-            Cv2.ImEncode(".png", bgr, out byte[] data, PngOptions);
-            return data;
+            Rectangle bounds = frame.Region.Source;
+            using Bitmap image = new(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
+            BitmapData bits = image.LockBits(new Rectangle(0, 0, bounds.Width, bounds.Height),
+                ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                using Mat rgb = Mat.FromPixelData(bounds.Height, bounds.Width, MatType.CV_8UC3, frame.Pixels);
+                using Mat bgr = Mat.FromPixelData(bounds.Height, bounds.Width, MatType.CV_8UC3, bits.Scan0, bits.Stride);
+                Cv2.CvtColor(rgb, bgr, ColorConversionCodes.RGB2BGR);
+            }
+            finally
+            {
+                image.UnlockBits(bits);
+            }
+            MemoryStream png = new();
+            image.Save(png, ImageFormat.Png);
+            return png;
         }
 
         private static MemoryStream EncodeDelta(ReadOnlySpan<byte> before, ReadOnlySpan<byte> after, int limit)
