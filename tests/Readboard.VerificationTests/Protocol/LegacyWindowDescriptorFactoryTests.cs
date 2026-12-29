@@ -1,11 +1,37 @@
 using System;
 using System.IO;
+using System.Windows.Forms;
+using readboard;
 using Xunit;
 
 namespace Readboard.VerificationTests.Protocol
 {
     public sealed class LegacyWindowDescriptorFactoryTests
     {
+        [Fact]
+        public void Fox_title_survives_binding_and_capture_without_losing_chinese_characters()
+        {
+            const string title = "[高级房1] > 43581号对弈房 观战中[第89手]";
+            NativeWindow window = new NativeWindow();
+            window.CreateHandle(new CreateParams { Caption = title, Width = 400, Height = 200 });
+            try
+            {
+                Assert.Equal(title, FoxWindowTitleReader.ReadWindowTitle(window.Handle));
+
+                var factory = new LegacyWindowDescriptorFactory();
+                Assert.True(factory.TryCreate(window.Handle, out WindowDescriptor descriptor));
+                Assert.Equal(title, descriptor.Title);
+
+                var platform = new Win32BoardCapturePlatform();
+                Assert.True(platform.TryDescribeWindow(window.Handle, null, out WindowDescriptor captured));
+                Assert.Equal(title, captured.Title);
+            }
+            finally
+            {
+                window.DestroyHandle();
+            }
+        }
+
         [Fact]
         public void GetSupportDpiState_DisposesProcessWithinDpiProbeScope()
         {
