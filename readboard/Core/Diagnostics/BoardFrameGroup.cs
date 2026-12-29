@@ -18,6 +18,7 @@ namespace readboard
     {
         private const int Magic = 0x01474252; // RBG + version 1
         private const int MaxRecords = 32;
+        private static readonly int[] PngOptions = { (int)ImwriteFlags.PngCompression, 1 };
         private const int MaxGroupBytes = 64 * 1024 * 1024;
         private const int Block = 48; // 16 packed RGB pixels
         private const int RecordHeader = 3 * sizeof(long) + 1 + sizeof(int);
@@ -96,7 +97,7 @@ namespace readboard
             using Mat rgb = Mat.FromPixelData(bounds.Height, bounds.Width, MatType.CV_8UC3, frame.Pixels);
             using Mat bgr = new();
             Cv2.CvtColor(rgb, bgr, ColorConversionCodes.RGB2BGR);
-            Cv2.ImEncode(".png", bgr, out byte[] data, (int)ImwriteFlags.PngCompression, 1);
+            Cv2.ImEncode(".png", bgr, out byte[] data, PngOptions);
             return data;
         }
 

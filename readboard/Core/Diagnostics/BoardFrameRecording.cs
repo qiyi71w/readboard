@@ -147,6 +147,7 @@ namespace readboard
             string path = Path.Combine(directory, $"{session:N}-{group.FirstNumber:D20}.rbg");
             string staging = path + ".part";
             FileStream output = new(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            bool published = false;
             try
             {
                 using (output)
@@ -154,12 +155,12 @@ namespace readboard
                 if (!revoked)
                 {
                     File.Move(staging, path);
-                    return;
+                    published = true;
                 }
             }
             finally
             {
-                if (revoked)
+                if (!published)
                     File.Delete(staging);
             }
         }
