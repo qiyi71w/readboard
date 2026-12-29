@@ -269,6 +269,7 @@ namespace readboard
         {
             lock (stateLock)
             {
+                loggingHandshake?.BeginHistorySession();
                 sessionState.StartedSync = true;
                 sessionState.KeepSync = true;
             }
@@ -277,7 +278,7 @@ namespace readboard
 
         public void EndKeepSync()
         {
-            loggingHandshake?.History?.StopSession();
+            loggingHandshake?.EndHistorySession();
             bool shouldSignal = false;
             lock (stateLock)
             {

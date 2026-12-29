@@ -382,7 +382,7 @@ namespace readboard
                 if (StartedSync)
                     Volatile.Write(ref activeKeepObservationGeneration, observationGeneration);
                 if (!StartedSync)
-                    loggingHandshake?.History?.StopSession();
+                    loggingHandshake?.EndHistorySession();
                 continuousSyncThread = null;
                 notifyStop = true;
             }

@@ -15,6 +15,26 @@ namespace readboard
         private volatile HistoryControl history;
         internal CaptureHistory History => history?.History;
 
+        // Serialize the session boundary with both applying a grant and reporting its epoch.
+        // No transport sends under this lock: the coordinator can stop from a worker thread.
+        private readonly object sessionGate = new();
+        private long nextSession, session;
+
+        internal void BeginHistorySession()
+        {
+            lock (sessionGate)
+                session = ++nextSession;
+        }
+
+        internal void EndHistorySession()
+        {
+            lock (sessionGate)
+            {
+                session = 0;
+                History?.StopSession();
+            }
+        }
+
         internal void Disconnect()
         {
             history?.History?.Close();
@@ -66,7 +86,9 @@ namespace readboard
                 if (active != null && rawLine.Length <= 256)
                 {
                     history ??= new HistoryControl(runtime, active.Id);
-                    string response = history.Handle(rawLine);
+                    string response;
+                    lock (sessionGate)
+                        response = history.Handle(rawLine, session);
                     if (response != null)
                         send(response);
                 }
