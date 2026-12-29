@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Xunit;
 using readboard;
 
@@ -66,6 +68,56 @@ namespace Readboard.VerificationTests.Protocol
                 snapshot.BackgroundSelection = platform.Bind(2);
                 Assert.True(coordinator.TryRunOneTimeSync());
                 Assert.Equal(fixture.ChangedProtocolLines, LastBoard(transport, fixture.BoardHeight));
+            }
+        }
+
+        [Fact]
+        public async Task AuthorizedRecordingPreservesOnlyTheSelectedBoardAndLeavesSyncUnchangedAfterRevocation()
+        {
+            ReplayFixture fixture = ReplayFixtureCatalog.LoadForeground5x5();
+            MovingBoardPlatform platform = new(fixture);
+            WebViewHostRecorder host = new()
+            {
+                Snapshot = new SyncCoordinatorHostSnapshot
+                {
+                    SyncMode = SyncMode.Background,
+                    BoardWidth = fixture.BoardWidth,
+                    BoardHeight = fixture.BoardHeight,
+                    SelectedWindowHandle = platform.Window.Handle,
+                    BackgroundSelection = platform.Bind(1)
+                }
+            };
+            RecordingTransport transport = new();
+            using SyncSessionCoordinator coordinator = new(transport, new LegacyProtocolAdapter());
+            string directory = Directory.CreateTempSubdirectory().FullName;
+            BoardFrameRecording recording = BoardFrameRecording.StartAuthorized(directory);
+            try
+            {
+                coordinator.AttachRuntime(new SyncSessionRuntimeDependencies
+                {
+                    Host = host,
+                    WindowDescriptorFactory = platform,
+                    CaptureService = new LegacyBoardCaptureService(platform),
+                    RecognitionService = new LegacyBoardRecognitionService(),
+                    PlacementService = new PassivePlacementService(),
+                    OverlayService = new PassiveOverlayService(),
+                    FrameRecording = recording
+                });
+                Assert.True(coordinator.TryRunOneTimeSync());
+                Assert.Equal(fixture.BaseProtocolLines, LastBoard(transport, fixture.BoardHeight));
+                await recording.CompleteAsync();
+                await recording.RevokeAsync();
+                platform.Variant = ReplayVariant.Changed;
+                Assert.True(coordinator.TryRunOneTimeSync());
+                Assert.Equal(fixture.ChangedProtocolLines, LastBoard(transport, fixture.BoardHeight));
+                string path = Assert.Single(Directory.GetFiles(directory));
+                var saved = Assert.Single(BoardFrameGroup.Read(path));
+                Assert.Equal(fixture.CreateCaptureResult(ReplayVariant.Base).Frame.PixelBuffer.Pixels, saved.Pixels.ToArray());
+            }
+            finally
+            {
+                await recording.RevokeAsync();
+                Directory.Delete(directory, recursive: true);
             }
         }
 

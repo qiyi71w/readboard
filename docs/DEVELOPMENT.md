@@ -293,6 +293,18 @@ Capture -> Recognition -> BoardSnapshot -> OutboundBoardSnapshotEmitter
 
 `MainForm.UpdateSelectedWindowHandle` 的 `NoOp` 只表示 Control Center 投影未变，不表示 HWND 未变；当前有效观察仍须切换实际窗口并清除旧标题绑定，`Stale` 仍拒绝。标题读取与截图必须指向同一选定窗口。
 
+### Lossless board frame groups
+
+Only a controlled session with explicit permission can attach a `BoardFrameRecording` to the sync runtime. The existing host protocol and text logging switches do not grant permission. Each grant starts a new session. `CompleteAsync` drains it; `RevokeAsync` discards pending frames and the unpublished group. Capture never waits for encoding or file I/O.
+
+The recorder uses the RGB pixels already sampled for recognition. Foreground and background selections are already cropped. For a client window, only a resolved board rectangle smaller than the window is eligible. An unavailable board produces a missing record, not an image of the window. Anything covering the selected region can appear in the image.
+
+Read completed `.rbg` files independently. A relative frame reference is the file name plus the record number. Ignore `.part` files. A sequence gap breaks the chain. Each group contains at most 32 records and occupies at most 64 MiB. Drop a damaged group and resume at the next one.
+
+- Little-endian header: `RBG` and version byte `1`, session GUID (16 bytes in .NET byte order), width and height (two 32-bit integers).
+- Records run to the final 32-byte SHA-256 digest of the header and records. Each starts with three signed 64-bit integers (session sequence starting at 1, UTC ticks since 0001-01-01, elapsed ticks since session start; one tick is 100 ns), a kind byte and a signed 32-bit payload length in bytes.
+- Kind `1` starts a group with an 8-bit RGB PNG. Kind `2` is raw DEFLATE over changed blocks in increasing order. Each block contains a 32-bit byte offset aligned to 48 bytes and up to 48 replacement bytes in the preceding frame's tightly packed, top-down RGB array. Only the last block of the image can be short. Kind `3` reuses the previous pixels. Kind `0` marks a missing frame and ends the group. These last two kinds have no payload. A missing frame may stand alone with zero dimensions.
+
 ### 双向落子的截图确认
 
 `PendingMoveState`（`readboard/Core/Models/SessionState.cs`）拥有请求入队、点击次数、截图观察窗口、整体期限及结果消费的状态转换。已完成但未消费的结果仍占用请求槽位。`SyncSessionCoordinator` 保留锁、worker、等待信号、几何准入及实际点击调用，协议响应仍通过 `HandlePlaceRequest` 返回。

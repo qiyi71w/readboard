@@ -829,11 +829,16 @@ namespace readboard
                 lock (stateLock)
                     cacheGeneration = snapshotCacheGeneration;
                 Stopwatch sampleStopwatch = Stopwatch.StartNew();
+                BoardFrameRecording recording = runtime.FrameRecording;
                 BoardFrame frame = CaptureFrame(runtime, snapshot, isOperationCurrent);
                 if (frame == null)
+                {
+                    recording?.TryRecord(null, null);
                     return false;
+                }
 
                 BoardRecognitionResult recognition = RecognizeFrame(runtime, snapshot, frame, isOperationCurrent);
+                recording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
                 if (recognition == null)
                     return false;
                 sampleStopwatch.Stop();

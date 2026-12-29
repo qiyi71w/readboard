@@ -10,6 +10,7 @@ namespace readboard
         public IMovePlacementService PlacementService { get; set; }
         public IOverlayService OverlayService { get; set; }
         public BoardDebugDiagnosticsWriter DebugDiagnostics { get; set; }
+        public BoardFrameRecording FrameRecording { get; init; }
         public ISyncWindowLocator WindowLocator { get; set; }
         public IWindowDescriptorFactory WindowDescriptorFactory { get; set; }
     }
