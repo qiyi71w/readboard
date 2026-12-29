@@ -29,7 +29,6 @@ namespace readboard
         private readonly Guid session;
         private RecordedFrame previous;
         private int keyBytes;
-        private int count;
 
         public BoardFrameGroup(Guid session, bool sparse = false)
         {
@@ -38,14 +37,12 @@ namespace readboard
         }
 
         internal long Size => data.Length + SHA256.HashSizeInBytes;
-        internal int Count => count;
-        internal long FirstUtc { get; private set; }
-        internal long LastUtc => previous.UtcTicks;
+        internal HistoryRange Range { get; private set; }
         internal long LastNumber => previous.Number;
 
         public long FirstNumber { get; private set; }
-        public bool Empty => count == 0;
-        public bool Full => count == MaxRecords || (!Empty && previous.Pixels == null);
+        public bool Empty => Range.Count == 0;
+        public bool Full => Range.Count == MaxRecords || (!Empty && previous.Pixels == null);
 
         public bool TryAppend(RecordedFrame frame)
         {
@@ -80,7 +77,6 @@ namespace readboard
             if (Empty)
             {
                 FirstNumber = frame.Number;
-                FirstUtc = frame.UtcTicks;
                 writer.Write(sparse ? SparseMagic : Magic);
                 writer.Write(session.ToByteArray());
                 writer.Write(frame.Region.Source.Width);
@@ -92,18 +88,31 @@ namespace readboard
             writer.Write((byte)kind);
             writer.Write(payload.Length);
             writer.Write(payload);
+            Range = Range.Include(frame.UtcTicks, frame.Pixels != null);
             previous = frame;
-            count++;
             return true;
         }
 
-        public void WriteTo(Stream destination)
+        public void WriteTo(Stream destination) => WriteTo(destination, null);
+
+        // A managed file without its digest is never a committed group. Check permission
+        // after the slow write, immediately before appending that final seal.
+        internal bool WriteTo(Stream destination, Func<bool> cancelled)
         {
             if (Empty)
                 throw new InvalidOperationException();
             ReadOnlySpan<byte> bytes = data.GetBuffer().AsSpan(0, (int)data.Length);
             destination.Write(bytes);
-            destination.Write(SHA256.HashData(bytes));
+            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(bytes, digest);
+            if (cancelled != null)
+            {
+                destination.Flush();
+                if (cancelled())
+                    return false;
+            }
+            destination.Write(digest);
+            return true;
         }
 
         private static MemoryStream EncodePng(RecordedFrame frame)
@@ -155,9 +164,13 @@ namespace readboard
             return output.Length < limit ? output : null;
         }
 
-        public static IEnumerable<DecodedBoardFrame> Read(string path)
+        public static IEnumerable<DecodedBoardFrame> Read(string path) => Read(path, false);
+
+        internal static IEnumerable<DecodedBoardFrame> Read(string path, bool managed)
         {
             using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (managed && file.Length == 0)
+                yield break;
             if (file.Length <= 28 + SHA256.HashSizeInBytes || file.Length > MaxGroupBytes)
                 throw new InvalidDataException();
             byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - SHA256.HashSizeInBytes);
@@ -170,7 +183,7 @@ namespace readboard
             using MemoryStream stream = new(data, writable: false);
             using BinaryReader reader = new(stream);
             int version = reader.ReadInt32();
-            if (version != Magic && version != SparseMagic)
+            if (version != SparseMagic && (managed || version != Magic))
                 throw new InvalidDataException();
             Guid session = new(reader.ReadBytes(16));
             int width = reader.ReadInt32();

@@ -214,6 +214,120 @@ namespace Readboard.VerificationTests.Diagnostics
             }
             finally { await VerificationCompletion.WaitAsync(h.Close(), "Close"); }
         }
+        private sealed class DelayedWrite(string path, Action afterWrite)
+            : FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Delete)
+        {
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                base.Write(buffer);
+                if (buffer.Length > 32)
+                {
+                    Flush();
+                    afterWrite();
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FailedReplacementRestoresThePriorGroupAfterDisplacement(bool revoke)
+        {
+            using ManualResetEventSlim pause = new(), resume = new();
+            int writes = 0;
+            var h = new CaptureHistory(root, 1, 3, create: path => new DelayedWrite(path, () =>
+            {
+                if (++writes != 2)
+                    return;
+                pause.Set();
+                VerificationCompletion.Wait(resume, "Replacement not released");
+                if (!revoke)
+                    throw new IOException();
+            }));
+            try
+            {
+                h.Set(1, "all");
+                h.Capture(1, 1, Board(1), null, null, 0, false);
+                await Flush(h);
+                long quota = new FileInfo(Directory.GetFiles(root, "*.rbg").Single()).Length + 512;
+                h.Set(2, "all", quota);
+                h.Capture(2, 2, Board(2), null, null, 0, false);
+                Task drain = h.FlushAsync();
+                VerificationCompletion.Wait(pause, "No unsealed image");
+                Assert.InRange(Directory.GetFiles(root).Sum(path => new FileInfo(path).Length), 1, quota);
+                if (revoke)
+                    h.Set(3, "off", quota);
+                resume.Set();
+                await VerificationCompletion.WaitAsync(drain, "Replacement");
+                await Flush(h);
+                Assert.Equal(1, Assert.Single(ReadFrames()).Number);
+                Assert.Equal("0", h.Observe().Split(' ')[15]);
+            }
+            finally
+            {
+                resume.Set();
+                await VerificationCompletion.WaitAsync(h.Close(), "Close");
+            }
+        }
+
+        [Fact]
+        public async Task LateRecoveryAndWriteDenialHaveSeparateHealthAndDurableGaps()
+        {
+            var path = Path.Combine(root, "writer.lock");
+            using var blocker = File.Open(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var h = new CaptureHistory(root, 1, 1, move: (_, _) => throw new IOException());
+            try
+            {
+                h.Set(1, "normal");
+                await Flush(h);
+                Assert.Contains(" storage ", h.Observe());
+                blocker.Dispose();
+                File.Delete(path);
+                await Flush(h);
+                Assert.Contains(" ready ", h.Observe());
+                h.Capture(1, 1, Board(1), null, null, 0, false);
+                await Flush(h);
+                Assert.Contains(" storage ", h.Observe());
+                await VerificationCompletion.WaitAsync(h.Close(), "Restart");
+                h = new CaptureHistory(root, 2, 1);
+                h.Set(1, "off");
+                await Flush(h);
+                Assert.Equal("1", h.Observe().Split(' ')[12]);
+            }
+            finally { await VerificationCompletion.WaitAsync(h.Close(), "Close"); }
+        }
+
+        [Fact]
+        public async Task QuotaChangeAccountsForOldGrantWithoutWritingItsQueue()
+        {
+            using ManualResetEventSlim pause = new(), resume = new();
+            var h = new CaptureHistory(root, 1, 1, new Clock(), (from, to) =>
+            {
+                pause.Set();
+                VerificationCompletion.Wait(resume, "Replacement not released");
+                File.Move(from, to);
+            });
+            try
+            {
+                h.Set(1, "all");
+                h.Capture(1, 1, Board(1), null, null, 0, false);
+                Task drain = h.FlushAsync();
+                VerificationCompletion.Wait(pause, "No pending image");
+                h.Capture(1, 2, Board(2), null, null, 0, false);
+                h.Set(2, "all", 1L << 30);
+                resume.Set();
+                await VerificationCompletion.WaitAsync(drain, "Old grant");
+                await Flush(h);
+                Assert.Equal("2", h.Observe().Split(' ')[12]);
+                Assert.Empty(ReadFrames());
+            }
+            finally
+            {
+                resume.Set();
+                await VerificationCompletion.WaitAsync(h.Close(), "Close");
+            }
+        }
+
         [Fact]
         public async Task ImageCapabilityRequiresAcceptedConnectionAndFreshRequest()
         {
