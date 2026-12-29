@@ -50,6 +50,8 @@ namespace Readboard.VerificationTests.Logging
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();
             fileSystem.BlockAppend = new ManualResetEventSlim(false);
+            using var entered = new ManualResetEventSlim(false);
+            fileSystem.AppendEntered = entered;
             using (LoggingRuntime runtime = LoggingHarness.Start(
                 LoggingHarness.Contract(),
                 fileSystem,
@@ -57,6 +59,8 @@ namespace Readboard.VerificationTests.Logging
             {
                 try
                 {
+                    runtime.Write(new LoggingRecord { EventId = "runtime.noise", Stream = LoggingStreams.App });
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
                     for (int i = 0; i < LoggingLimits.QueueCapacity + 64; i++)
                     {
                         runtime.Write(new LoggingRecord
@@ -73,6 +77,7 @@ namespace Readboard.VerificationTests.Logging
                 }
                 finally
                 {
+                    fileSystem.AppendEntered = null;
                     fileSystem.BlockAppend.Set();
                 }
             }

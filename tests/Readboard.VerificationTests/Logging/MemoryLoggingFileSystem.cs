@@ -32,6 +32,7 @@ namespace Readboard.VerificationTests.Logging
         public bool FailWriteAllBytes { get; set; }
         public bool FailWritePng { get; set; }
         public ManualResetEventSlim BlockAppend { get; set; }
+        public ManualResetEventSlim AppendEntered { get; set; }
 
         public bool TryCreateDirectory(string path)
         {
@@ -114,8 +115,8 @@ namespace Readboard.VerificationTests.Logging
 
         public bool TryAppend(string path, ReadOnlySpan<byte> bytes)
         {
-            if (BlockAppend != null)
-                BlockAppend.Wait();
+            AppendEntered?.Set();
+            BlockAppend?.Wait();
             if (FailAppend)
                 return false;
             lock (sync)
