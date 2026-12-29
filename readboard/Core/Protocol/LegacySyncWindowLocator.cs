@@ -8,6 +8,27 @@ namespace readboard
 {
     internal sealed class LegacySyncWindowLocator : ISyncWindowLocator
     {
+        // LizzieYzy Next titles its Yike web window with its own translation of BottomToolbar.yikeLive
+        // or BottomToolbar.yikeRoom, optionally followed by the sync status. The Tauri and Java
+        // editions translate some of them differently. Case matters: the Java live list, which has
+        // no board, is titled "Yike Live Center".
+        private static readonly string[] YikeTitlePrefixes =
+        {
+            "弈客直播",
+            "弈客大厅",
+            "弈客大廳",
+            "Yike live",
+            "Yike room",
+            "Yike (弈客) ライブ",
+            "Yike (弈客) ルーム",
+            "Yike 생중계",
+            "Yike 실시간",
+            "Yike 대국실",
+            "Yike ไลฟ์",
+            "เย้ ไลฟ์เลย",
+            "ห้องยี้"
+        };
+
         public IntPtr FindWindowHandle(SyncMode syncMode)
         {
             if (syncMode == SyncMode.Tygem)
@@ -88,8 +109,12 @@ namespace readboard
             if (string.IsNullOrEmpty(title))
                 return false;
 
-            return title.StartsWith("弈客大厅", StringComparison.Ordinal)
-                || title.StartsWith("弈客直播", StringComparison.Ordinal);
+            foreach (string prefix in YikeTitlePrefixes)
+            {
+                if (title.StartsWith(prefix, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         private static IntPtr FindYikeWindow()
@@ -215,7 +240,7 @@ namespace readboard
             return builder.ToString();
         }
 
-        private static string GetWindowTitle(IntPtr handle)
+        internal static string GetWindowTitle(IntPtr handle)
         {
             StringBuilder builder = new StringBuilder(256);
             GetWindowText(handle, builder, builder.Capacity);
@@ -235,7 +260,7 @@ namespace readboard
         [DllImport("user32.dll")]
         private static extern IntPtr GetShellWindow();
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr handle, StringBuilder title, int maxCount);
 
         [DllImport("user32.dll")]

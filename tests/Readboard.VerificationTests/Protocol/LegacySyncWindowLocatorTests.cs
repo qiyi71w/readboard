@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Windows.Forms;
 using Xunit;
 using readboard;
 
@@ -15,6 +16,51 @@ namespace Readboard.VerificationTests.Protocol
             Assert.True(LegacySyncWindowLocator.IsYikeTitleCandidate("弈客直播 - 19路"));
             Assert.False(LegacySyncWindowLocator.IsYikeTitleCandidate("野狐"));
             Assert.False(LegacySyncWindowLocator.IsYikeTitleCandidate(string.Empty));
+        }
+
+        [Theory]
+        [InlineData("弈客大廳")]
+        [InlineData("Yike live")]
+        [InlineData("Yike room")]
+        [InlineData("Yike (弈客) ライブ (Shift+O)")]
+        [InlineData("Yike (弈客) ルーム")]
+        [InlineData("Yike 생중계")]
+        [InlineData("Yike 실시간")]
+        [InlineData("Yike 대국실")]
+        [InlineData("Yike ไลฟ์")]
+        [InlineData("เย้ ไลฟ์เลย")]
+        [InlineData("ห้องยี้")]
+        public void Yike_title_matches_in_every_host_language(string title)
+        {
+            Assert.True(LegacySyncWindowLocator.IsYikeTitleCandidate(title));
+            Assert.True(LegacySyncWindowLocator.IsYikeTitleCandidate(title + "  —  186031"));
+        }
+
+        [Theory]
+        [InlineData("Yike Live Center")]
+        [InlineData("Open Yike web page")]
+        [InlineData("Yike")]
+        public void Other_yike_titles_do_not_match(string title)
+        {
+            Assert.False(LegacySyncWindowLocator.IsYikeTitleCandidate(title));
+        }
+
+        [Theory]
+        [InlineData("弈客大厅")]
+        [InlineData("Yike 대국실")]
+        [InlineData("ห้องยี้")]
+        public void Window_title_is_read_independently_of_the_system_code_page(string title)
+        {
+            NativeWindow window = new NativeWindow();
+            window.CreateHandle(new CreateParams { Caption = title });
+            try
+            {
+                Assert.Equal(title, LegacySyncWindowLocator.GetWindowTitle(window.Handle));
+            }
+            finally
+            {
+                window.DestroyHandle();
+            }
         }
 
         [Fact]
