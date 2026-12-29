@@ -13,6 +13,8 @@
     <AssemblyName>readboard</AssemblyName>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <!-- .NET 9+ marks the apphost CET-compatible by default; CoreCLR then aborts at startup on Windows installs missing the CET updates. -->
+    <CETCompat>false</CETCompat>
   </PropertyGroup>
 
   <ItemGroup>
