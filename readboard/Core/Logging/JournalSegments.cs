@@ -13,6 +13,9 @@ namespace readboard
         private readonly ILoggingClock clock;
         private readonly ILoggingFileSystem fs;
         private volatile LoggingPersistenceHealth health;
+        private volatile bool sealFault;
+        private volatile bool cleanupFault;
+        private DateTime cleanedOn;
         private string path;
         private DateTime day;
         private long length;
@@ -28,7 +31,20 @@ namespace readboard
             this.fs = fs;
         }
 
-        internal LoggingPersistenceHealth Health => health;
+        internal LoggingPersistenceHealth Health => (sealFault || cleanupFault) && health == LoggingPersistenceHealth.Healthy
+            ? LoggingPersistenceHealth.Degraded : health;
+
+        internal void MaintainIdle()
+        {
+            DateTime today = clock.UtcNow.ToLocalTime().Date;
+            if (cleanedOn == today)
+                return;
+            if (path != null && day != today)
+                Close();
+            // An inactive trace still expires, but needs no space reserved for a new volume.
+            cleanupFault = !Cleanup(false);
+            cleanedOn = today;
+        }
 
         internal int Write(ReadOnlySpan<byte> bytes)
         {
@@ -39,11 +55,13 @@ namespace readboard
             {
                 day = today;
                 length = 0;
-                if (!fs.TryCreateDirectory(directory) || !ReserveSegment())
+                if (!fs.TryCreateDirectory(directory) || !Cleanup(true))
                 {
                     health = LoggingPersistenceHealth.Unavailable;
                     return 0;
                 }
+                cleanupFault = false;
+                cleanedOn = today;
                 do
                 {
                     path = Path.Combine(directory, FormattableString.Invariant($"{stream}.{day:yyyy-MM-dd}.{run}.{++index}.jsonl"));
@@ -70,22 +88,19 @@ namespace readboard
             string prior = path;
             path = null;
             string temp = prior + ".part";
-            if (!fs.TryAppend(prior, Seal))
-                health = LoggingPersistenceHealth.Degraded;
-            else if (!fs.TryCreateGzip(prior, temp) || !fs.TryMove(temp, prior + ".gz") || !fs.TryDelete(prior))
-            {
+            sealFault = !fs.TryAppend(prior, Seal) || !fs.TryCreateGzip(prior, temp)
+                || !fs.TryMove(temp, prior + ".gz") || !fs.TryDelete(prior);
+            if (sealFault)
                 fs.TryDelete(temp);
-                health = LoggingPersistenceHealth.Degraded;
-            }
         }
 
         // Reserve room for an entire active volume so the hot append path never scans history.
-        private bool ReserveSegment()
+        private bool Cleanup(bool reserveVolume)
         {
             if (!fs.TryListFiles(directory, out var files))
                 return false;
             var entries = new List<(string Path, DateTime Last, long Size)>();
-            long total = LoggingLimits.RollBytes;
+            long total = reserveVolume ? LoggingLimits.RollBytes : 0;
             foreach (string file in files)
             {
                 string[] parts = Path.GetFileName(file).Split('.');
@@ -103,7 +118,7 @@ namespace readboard
             entries.Sort((a, b) => a.Last.CompareTo(b.Last));
             foreach (var entry in entries)
             {
-                if (entry.Last > cutoff && total <= LoggingLimits.ClassTotalBytes)
+                if (entry.Last > cutoff && (!reserveVolume || total <= LoggingLimits.ClassTotalBytes))
                     break;
                 if (!fs.TryDelete(entry.Path))
                     return false;

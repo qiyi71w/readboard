@@ -1,6 +1,7 @@
 using System.Threading.Tasks;
 using Xunit;
 using Readboard.VerificationTests.Support;
+using Readboard.VerificationTests.Logging;
 using readboard;
 
 namespace Readboard.VerificationTests.Protocol
@@ -89,6 +90,8 @@ namespace Readboard.VerificationTests.Protocol
         public async Task HandlePlaceRequest_InvalidSnapshotsDoNotRetryAndWaiterTimesOut()
         {
             using PendingMoveRequestHarness harness = new PendingMoveRequestHarness();
+            var fs = new MemoryLoggingFileSystem();
+            using var runtime = LoggingHarness.AttachJournal(harness.Coordinator, fs);
             harness.Start();
             Task<PlaceRequestExecutionResult> request = harness.Request(maxAttempts: 10);
             harness.WaitForObservation();
@@ -102,6 +105,12 @@ namespace Readboard.VerificationTests.Protocol
             // Leave capture blocked: the request waiter must enforce the total deadline itself.
             PlaceRequestExecutionResult result = await VerificationCompletion.WaitAsync(
                 request, "Missing snapshots left the request waiting after its deadline.");
+            runtime.Drain();
+            Assert.Contains(SyncJournalTests.Read(fs, "daily"), row =>
+            {
+                var sync = row.GetProperty("event").GetProperty("sync");
+                return sync.GetProperty("stage").GetString() == "result" && sync.GetProperty("outcome").GetString() == "timeout";
+            });
             Assert.True(result.ShouldSendResponse);
             Assert.False(result.Success);
             Assert.Equal(1, harness.PlacementCount);

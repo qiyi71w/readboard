@@ -37,6 +37,7 @@ namespace readboard
         private long queuedTimestamp;
         private long verificationStartedTimestamp;
 
+        public bool TimedOut { get; private set; }
         public bool IsPlacementAvailable => phase == Phase.Ready;
         public bool HasCompletedResult => phase == Phase.Completed || phase == Phase.Cancelled;
 
@@ -52,6 +53,7 @@ namespace readboard
             attemptsRemaining = verifyMove
                 ? AppConfig.ResolveMoveVerifyTotalPlacementAttempts(request.MoveVerifyMaxAttempts)
                 : 1;
+            TimedOut = false;
             queuedTimestamp = clock.GetTimestamp();
             phase = Phase.Ready;
             return true;
@@ -62,7 +64,7 @@ namespace readboard
             request = null;
             if (!IsPlacementAvailable)
                 return false;
-            if (attemptsRemaining <= 0 || HasTimedOut())
+            if (attemptsRemaining <= 0 || CheckDeadline())
             {
                 Complete(false);
                 return false;
@@ -80,7 +82,7 @@ namespace readboard
                 return;
             if (verifyMove && success && keepSync)
             {
-                if (!HasTimedOut())
+                if (!CheckDeadline())
                 {
                     verificationStartedTimestamp = clock.GetTimestamp();
                     phase = Phase.Confirming;
@@ -95,7 +97,7 @@ namespace readboard
         {
             if (phase != Phase.Confirming)
                 return null;
-            if (HasTimedOut())
+            if (CheckDeadline())
             {
                 Complete(false);
                 return SyncOutcome.Timeout;
@@ -131,7 +133,7 @@ namespace readboard
         {
             if (!keepSync)
                 Cancel();
-            if ((phase == Phase.Ready || phase == Phase.Confirming) && HasTimedOut())
+            if ((phase == Phase.Ready || phase == Phase.Confirming) && CheckDeadline())
                 Complete(false);
             if (HasCompletedResult)
             {
@@ -150,9 +152,10 @@ namespace readboard
             return false;
         }
 
-        private bool HasTimedOut()
+        private bool CheckDeadline()
         {
-            return verifyMove && clock.GetElapsedTime(queuedTimestamp) >= ConfirmationTimeout;
+            TimedOut = verifyMove && clock.GetElapsedTime(queuedTimestamp) >= ConfirmationTimeout;
+            return TimedOut;
         }
 
         private bool IsMoveVisible(BoardSnapshot snapshot, int boardWidth)

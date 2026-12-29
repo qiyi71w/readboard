@@ -29,6 +29,8 @@ namespace readboard
         private readonly LoggingRecord[] tail = new LoggingRecord[LoggingLimits.CrashTailSize];
         private readonly BoundedLogQueue appQueue = new BoundedLogQueue();
         private readonly BoundedLogQueue traceQueue = new BoundedLogQueue();
+        private readonly BoundedLogQueue crashQueue = new BoundedLogQueue();
+        private int terminating;
         private readonly ManualResetEventSlim pulse = new ManualResetEventSlim(false);
         private readonly LoggerFactory loggerFactory;
         private readonly ILogger logger;
@@ -242,6 +244,7 @@ namespace readboard
                 if (detailed != null && detailed.Health > traceHealth)
                     traceHealth = detailed.Health;
                 int appDrops = LoggingWireContract.CombineDropCount(appQueue.DropCount, daily?.Drops ?? 0);
+                appDrops = LoggingWireContract.CombineDropCount(appDrops, crashQueue.DropCount);
                 int traceDrops = LoggingWireContract.CombineDropCount(traceQueue.DropCount, detailed?.Drops ?? 0);
                 LoggingPersistenceHealth persistence = LoggingWireContract.WorstPersistence(
                     appHealth,
@@ -325,7 +328,7 @@ namespace readboard
 
                 if (string.Equals(record.Stream, LoggingStreams.Crash, StringComparison.Ordinal))
                 {
-                    PersistCrash(record);
+                    EnqueueCrash(record);
                     return;
                 }
                 if (string.Equals(record.Stream, LoggingStreams.Trace, StringComparison.Ordinal))
@@ -367,7 +370,17 @@ namespace readboard
             Write(record);
         }
 
-        public void RecordCrash(Exception exception, string kind)
+        public void RecordCrash(Exception exception, string kind) => EnqueueCrash(CrashSnapshot(exception, kind));
+
+        private void EnqueueCrash(LoggingRecord record)
+        {
+            if (disposed)
+                return;
+            crashQueue.TryEnqueue(record);
+            pulse.Set();
+        }
+
+        private LoggingRecord CrashSnapshot(Exception exception, string kind)
         {
             LoggingRecord record = new LoggingRecord();
             record.TimestampUtc = clock.UtcNow;
@@ -380,7 +393,7 @@ namespace readboard
             record.Fields["kind"] = LoggingField.Safe(kind ?? "unhandled");
             record = LoggingProjection.Project(record, ProcessSessionId, record.TimestampUtc);
             record.CrashTail = SnapshotTail();
-            PersistCrash(record);
+            return record;
         }
 
         public void InstallCrashHandlers()
@@ -408,15 +421,15 @@ namespace readboard
 
         internal void HandleThreadException(Exception exception)
         {
-            RecordCrash(exception, "thread");
-            RequestTerminate();
+            WriteFatal(CrashSnapshot(exception, "thread"), false);
         }
 
         internal void HandleUnhandledException(Exception exception, bool isTerminating)
         {
-            RecordCrash(exception, "unhandled");
             if (isTerminating)
-                RequestTerminate();
+                WriteFatal(CrashSnapshot(exception, "unhandled"), true);
+            else
+                RecordCrash(exception, "unhandled");
         }
 
         internal void HandleUnobservedTaskException(Exception exception)
@@ -428,6 +441,7 @@ namespace readboard
         {
             if (appWorker == null && traceWorker == null)
             {
+                Pump(crashQueue, crashSink);
                 Pump(appQueue, appSink);
                 Pump(traceQueue, traceSink);
                 while (daily?.Pump() == true) { }
@@ -436,7 +450,7 @@ namespace readboard
             }
 
             DateTime deadline = DateTime.UtcNow.AddSeconds(2);
-            while (DateTime.UtcNow < deadline && (appQueue.Count > 0 || traceQueue.Count > 0))
+            while (DateTime.UtcNow < deadline && (appQueue.Count > 0 || traceQueue.Count > 0 || crashQueue.Count > 0))
                 pulse.Set();
         }
 
@@ -451,6 +465,7 @@ namespace readboard
             loggerFactory.Dispose();
             if (appWorker == null)
             {
+                Pump(crashQueue, crashSink);
                 Pump(appQueue, appSink);
                 Pump(traceQueue, traceSink);
                 daily?.Finish();
@@ -559,12 +574,16 @@ namespace readboard
             while (Volatile.Read(ref running) != 0)
             {
                 bool wrote = journal?.Pump() == true;
+                if (queue == appQueue)
+                    wrote |= PumpOnce(crashQueue, crashSink);
                 if (!PumpOnce(queue, sink) && !wrote)
                 {
                     pulse.Wait(100);
                     pulse.Reset();
                 }
             }
+            if (queue == appQueue)
+                Pump(crashQueue, crashSink);
             journal?.Finish();
             Pump(queue, sink);
         }
@@ -593,28 +612,49 @@ namespace readboard
                     count++;
                 }
             }
-            if (sink.TryWriteLine(batch?.ToString() ?? line))
+            if (sink.TryWriteBatch(batch?.ToString() ?? line, out int committed))
                 probeHealth = LoggingPersistenceHealth.Healthy;
             else
-                queue.NoteFailed(count);
+                queue.NoteFailed(count - committed);
             return true;
         }
 
-        private void PersistCrash(LoggingRecord record)
+        private void WriteFatal(LoggingRecord snapshot, bool clrTerminating)
+        {
+            // CLR termination cannot be deferred past its callback. The UI instead returns
+            // immediately; neither the watchdog nor the writer depends on the thread pool.
+            if (Interlocked.Exchange(ref terminating, 1) != 0)
+                return;
+            try
+            {
+                var writer = new Thread(() => PersistFatal(snapshot)) { IsBackground = true, Name = "readboard-crash" };
+                writer.Start();
+                void Finish()
+                {
+                    try { writer.Join(150); }
+                    finally { RequestTerminate(); }
+                }
+                if (clrTerminating)
+                    Finish();
+                else
+                    new Thread(Finish) { Name = "readboard-crash-exit" }.Start();
+            }
+            catch (Exception error) when (error is OutOfMemoryException or ThreadStateException)
+            {
+                RequestTerminate();
+            }
+        }
+
+        private void PersistFatal(LoggingRecord snapshot)
         {
             try
             {
-                string line;
-                if (!LoggingJsonlSerializer.TrySerialize(record, out line))
-                    return;
-                RollingFileSink sink;
-                lock (sync)
-                    sink = crashSink;
-                if (sink != null)
-                    sink.TryWriteLine(line);
+                if (LoggingJsonlSerializer.TrySerialize(snapshot, out string line))
+                    crashSink.TryWriteBatch(line, out _);
             }
-            catch
+            catch (Exception)
             {
+                // This is the last-chance writer. Never recurse into the fatal handler.
             }
         }
 
@@ -729,12 +769,7 @@ namespace readboard
             hooksInstalled = false;
         }
 
-        private void RequestTerminate()
-        {
-            Action action = terminate;
-            if (action != null)
-                action();
-        }
+        private void RequestTerminate() => Interlocked.Exchange(ref terminate, null)?.Invoke();
 
         private static void TerminateProcess()
         {

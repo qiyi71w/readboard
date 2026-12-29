@@ -142,11 +142,18 @@ namespace readboard
             return count;
         }
 
-        internal bool Pump()
+        internal bool Pump() => PumpBatch() == BatchResult.Written;
+
+        private enum BatchResult { Idle, Written, Failed }
+
+        private BatchResult PumpBatch()
         {
             int count = TakeBatch();
             if (count == 0)
-                return false;
+            {
+                segments.MaintainIdle();
+                return BatchResult.Idle;
+            }
             buffer.SetLength(0);
             using var writer = new Utf8JsonWriter(buffer);
             for (int i = 0; i < count; i++)
@@ -182,19 +189,28 @@ namespace readboard
             }
             int written = segments.Write(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
             if (written == buffer.Length)
-                return true;
+                return BatchResult.Written;
             lock (pending)
             {
                 for (int i = 0; i < count; i++)
                     if (ends[i] > written)
                         Lose(batch[i], true);
             }
-            return false;
+            return BatchResult.Failed;
         }
 
         internal void Finish()
         {
-            while (Pump()) { }
+            // One further batch can carry the storage gap after a transient failure.
+            int failures = 0;
+            while (failures < 2)
+            {
+                var result = PumpBatch();
+                if (result == BatchResult.Idle)
+                    break;
+                if (result == BatchResult.Failed)
+                    failures++;
+            }
             segments.Close();
         }
     }

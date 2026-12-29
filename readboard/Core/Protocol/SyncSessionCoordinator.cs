@@ -356,7 +356,8 @@ namespace readboard
                     if (completed)
                     {
                         pendingConnection?.Record(0, new SyncEvent(SyncStage.Result,
-                            !result.ShouldSendResponse ? SyncOutcome.Cancelled : result.Success ? SyncOutcome.Ok : SyncOutcome.Failed,
+                            !result.ShouldSendResponse ? SyncOutcome.Cancelled : result.Success ? SyncOutcome.Ok :
+                            sessionState.PendingMove.TimedOut ? SyncOutcome.Timeout : SyncOutcome.Failed,
                             JournalConnection.Elapsed(pendingStart), pendingId));
                         pendingConnection = null;
                         return result;
@@ -677,7 +678,6 @@ namespace readboard
             {
                 outboundProtocolDispatcher.SendMessageWhileSynchronized(
                     protocolAdapter.CreateStopAutoPlayMessage());
-                Journal?.Record(0, new SyncEvent(SyncStage.Authorization, SyncOutcome.Disabled));
             }
             ClearSentAutoPlayAuthorization();
         }
@@ -686,6 +686,8 @@ namespace readboard
         {
             lock (stateLock)
             {
+                if (lastSentPlayStateSignature != null)
+                    Journal?.Record(0, new SyncEvent(SyncStage.Authorization, SyncOutcome.Disabled));
                 autoPlayAuthorizationGeneration++;
                 lastSentPlayStateSignature = null;
                 lastSentAutoPlayColorMode = null;
@@ -900,12 +902,15 @@ namespace readboard
                 protocolLines);
         }
 
-        private void ResetSyncCachesCore()
+        private void ResetSyncCachesCore(bool keepObservation = false)
         {
             snapshotCacheGeneration++;
-            previousCells = null;
-            previousConnection = null;
-            latestFrame = 0;
+            if (!keepObservation)
+            {
+                previousCells = null;
+                previousConnection = null;
+                latestFrame = 0;
+            }
             stableSnapshotConfirmed = false;
             sessionState.LastBoardPayload = null;
             sessionState.LastOverlayProtocolLine = null;

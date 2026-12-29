@@ -9,6 +9,7 @@ using Xunit;
 using readboard;
 using Readboard.VerificationTests.Support;
 using Readboard.VerificationTests.Host;
+using Readboard.VerificationTests.Logging;
 
 namespace Readboard.VerificationTests.Protocol
 {
@@ -272,6 +273,8 @@ namespace Readboard.VerificationTests.Protocol
         {
             RecordingTransport transport = new RecordingTransport();
             SyncSessionCoordinator coordinator = new SyncSessionCoordinator(transport, new LegacyProtocolAdapter());
+            var fs = new MemoryLoggingFileSystem();
+            using var logs = LoggingHarness.AttachJournal(coordinator, fs);
             coordinator.SetSyncBoth(true);
             object snapshot = CreateSnapshot(typeof(SyncCoordinatorHostSnapshot), SyncMode.Foreground, IntPtr.Zero);
             SetProperty(snapshot, "PlayColor", "white");
@@ -319,6 +322,12 @@ namespace Readboard.VerificationTests.Protocol
                     VerificationCompletion.Wait(host.KeepStopped, "Keep sync did not stop.");
                 }
                 Assert.Equal(cycle + 1, transport.CountLines("stopsync"));
+                logs.Drain();
+                var outcomes = SyncJournalTests.Read(fs, "daily").Select(row => row.GetProperty("event").GetProperty("sync"))
+                    .Where(sync => sync.GetProperty("stage").GetString() == "authorization")
+                    .Select(sync => sync.GetProperty("outcome").GetString());
+                Assert.Equal(Enumerable.Range(0, transport.CountLines(playLine))
+                    .SelectMany(_ => new[] { "enabled", "disabled" }), outcomes);
             }
         }
 

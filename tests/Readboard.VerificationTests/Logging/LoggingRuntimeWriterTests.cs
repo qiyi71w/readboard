@@ -113,7 +113,7 @@ namespace Readboard.VerificationTests.Logging
         }
 
         [Fact]
-        public void Crash_WritesDirectlyAndKeepsFixedTail()
+        public void FatalCrashKeepsFixedTailBeforeTermination()
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();
             bool terminated = false;
@@ -163,6 +163,66 @@ namespace Readboard.VerificationTests.Logging
                 Assert.False(terminated);
                 Assert.Contains("unobserved", fileSystem.ReadAllText(Path.Combine(LoggingHarness.ContractRoot, "crash.log")));
             }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async System.Threading.Tasks.Task BlockedCrashSinkCannotHoldTermination(bool ui)
+        {
+            using var entered = new ManualResetEventSlim();
+            using var terminated = new ManualResetEventSlim();
+            using var released = new ManualResetEventSlim();
+            var fs = new MemoryLoggingFileSystem { AppendEntered = entered, BlockAppend = released };
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(), fs, terminate: terminated.Set);
+            var callback = System.Threading.Tasks.Task.Run(() =>
+            {
+                if (ui)
+                    runtime.HandleThreadException(new IOException());
+                else
+                    runtime.HandleUnhandledException(new IOException(), true);
+            });
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+                Assert.True(terminated.Wait(TimeSpan.FromSeconds(2)));
+            }
+            finally
+            {
+                released.Set();
+                await callback;
+            }
+        }
+
+        [Theory]
+        [InlineData("app")]
+        [InlineData("trace")]
+        public void PartialBatchCountsOnlyLostLinesAndRecoveryIsReadable(string stream)
+        {
+            var fs = new MemoryLoggingFileSystem();
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(true), fs);
+            runtime.ApplySet(new LoggingSetRequest { Trace = LoggingToggle.On });
+            void Put(string name) => runtime.Write(new LoggingRecord
+            {
+                Stream = stream, Level = LogLevel.Information, EventId = name
+            });
+            string path = Path.Combine(runtime.LogRoot, stream + ".log");
+            Put("WebView_hostConnected");
+            runtime.Drain();
+            fs.PartialAppendBytes = (int)fs.GetLength(path) + 13;
+            Put("WebView_hostConnected");
+            Put("WebView_boardSent");
+            Put("WebView_boardSent");
+            runtime.Drain();
+            Assert.Equal(2, runtime.Observe().DropCount);
+            Assert.Equal(LoggingFailureReason.WriterFault, runtime.Observe().Reason);
+            Put("WebView_hostReadyLog");
+            runtime.Drain();
+            Assert.Equal(LoggingPersistenceHealth.Healthy, runtime.Observe().Persistence);
+            string[] lines = fs.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(3, lines.Length);
+            Assert.Equal("WebView_hostReadyLog", System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(lines[2])
+                .GetProperty("eventId").GetString());
         }
 
         [Fact]

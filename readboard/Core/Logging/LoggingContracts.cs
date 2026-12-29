@@ -90,6 +90,7 @@ namespace readboard
         bool TryReadAllBytes(string path, out byte[] bytes);
         bool TryWriteAllBytes(string path, byte[] bytes);
         bool TryAppend(string path, ReadOnlySpan<byte> bytes);
+        bool TryTruncate(string path, long length);
         bool StartsWith(string path, ReadOnlySpan<byte> prefix);
         bool TryMove(string sourcePath, string destinationPath);
         bool TryDelete(string path);
@@ -219,6 +220,21 @@ namespace readboard
                 return true;
             }
             catch
+            {
+                return false;
+            }
+        }
+
+        public bool TryTruncate(string path, long length)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (stream.Length > length)
+                    stream.SetLength(length);
+                return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 return false;
             }

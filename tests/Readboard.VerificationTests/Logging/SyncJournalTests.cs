@@ -12,7 +12,7 @@ namespace Readboard.VerificationTests.Logging
 {
     public sealed class SyncJournalTests
     {
-        private static JsonElement[] Read(MemoryLoggingFileSystem fs, string channel)
+        internal static JsonElement[] Read(MemoryLoggingFileSystem fs, string channel)
         {
             string root = Path.Combine(LoggingHarness.ContractRoot, "journal-v1");
             return fs.ListFiles(root).Where(p => Path.GetFileName(p).StartsWith(channel + ".") && p.EndsWith(".jsonl"))
@@ -25,15 +25,8 @@ namespace Readboard.VerificationTests.Logging
         public async Task PhysicalSuccessIsNotConfirmationAndOnlyAnObservationCanRetry()
         {
             var fs = new MemoryLoggingFileSystem();
-            var options = LoggingHarness.Contract(diagnostics: true);
-            using var runtime = LoggingHarness.Start(options, fs);
             using var game = new PendingMoveRequestHarness();
-            string offer = null;
-            var protocol = new LoggingHandshakeController(options, runtime, line => offer = line);
-            game.Coordinator.AttachLoggingHandshake(protocol);
-            protocol.EmitCapability();
-            protocol.TryHandleInbound("readboardJournalOpen " + options.ProcessSessionId + " probe");
-            protocol.TryHandleInbound(offer.Replace("Ready", "Accept"));
+            using var runtime = LoggingHarness.AttachJournal(game.Coordinator, fs);
             game.Start();
             var move = game.Request(maxAttempts: 2);
             game.WaitForObservation();
@@ -109,6 +102,90 @@ namespace Readboard.VerificationTests.Logging
             runtime.Drain();
             Assert.True(fs.FileExists(first + ".gz"));
             Assert.Equal(1, Assert.Single(Read(fs, "daily")).GetProperty("frame").GetInt64());
+        }
+        [Fact]
+        public void ShutdownCarriesFirstFailedBatchGapIntoRemainingRecords()
+        {
+            var fs = new MemoryLoggingFileSystem { FailNextAppends = 1 };
+            using (var runtime = LoggingHarness.Start(LoggingHarness.Contract(true), fs))
+            {
+                var link = runtime.Offer();
+                runtime.Activate(link);
+                for (int i = 1; i <= 300; i++)
+                    link.Record(i, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Sent));
+            }
+            string path = Assert.Single(fs.ListFiles(Path.Combine(LoggingHarness.ContractRoot, "journal-v1")));
+            Assert.True(fs.TryReadAllBytes(path, out var bytes));
+            using var compressed = new System.IO.Compression.GZipStream(new MemoryStream(bytes),
+                System.IO.Compression.CompressionMode.Decompress);
+            using var reader = new StreamReader(compressed);
+            string[] lines = reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var gap = JsonSerializer.Deserialize<JsonElement>(lines[0]).GetProperty("event").GetProperty("gap");
+            Assert.Equal("storage", gap.GetProperty("reason").GetString());
+            Assert.Equal(301, gap.GetProperty("count").GetInt32() + lines.Length - 2);
+            Assert.Equal(300, JsonSerializer.Deserialize<JsonElement>(lines[^2]).GetProperty("frame").GetInt32());
+            Assert.Equal("null", lines[^1]);
+        }
+
+        [Fact]
+        public void DailyOnlyActivityExpiresOldTraceWithoutReservingAnotherVolume()
+        {
+            var fs = new MemoryLoggingFileSystem();
+            var clock = new FakeLoggingClock(new DateTime(2026, 8, 21, 17, 0, 0, DateTimeKind.Utc));
+            string root = Path.Combine(LoggingHarness.ContractRoot, "journal-v1");
+            string old = Path.Combine(root, "trace.2026-08-10.1.1.jsonl.gz");
+            string fresh = Path.Combine(root, "trace.2026-08-20.2.1.jsonl.gz");
+            string other = Path.Combine(root, "trace.old.1.1.jsonl.gz");
+            foreach (string path in new[] { old, fresh, other })
+            {
+                fs.TryWriteAllBytes(path, new byte[] { 1 });
+                fs.SetLastWriteUtc(path, clock.UtcNow.AddDays(path == fresh ? -1 : -11));
+            }
+            fs.SetReportedLength(fresh, LoggingLimits.ClassTotalBytes);
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(true), fs, clock);
+            var link = runtime.Offer();
+            runtime.Activate(link);
+            runtime.Drain();
+            Assert.False(fs.FileExists(old));
+            Assert.True(fs.FileExists(fresh));
+            clock.UtcNow = clock.UtcNow.AddDays(7);
+            link.Record(1, new SyncEvent(SyncStage.Capture, SyncOutcome.Ok));
+            runtime.Drain();
+            Assert.False(fs.FileExists(fresh));
+            Assert.True(fs.FileExists(other));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void HealthOnlyRecoversAfterAffectedOperationSucceeds(bool journal)
+        {
+            var fs = new MemoryLoggingFileSystem();
+            var clock = new FakeLoggingClock(DateTime.UtcNow);
+            using var runtime = LoggingHarness.Start(LoggingHarness.Contract(true), fs, clock);
+            var link = runtime.Offer();
+            if (journal)
+                runtime.Activate(link);
+            void Write()
+            {
+                if (journal)
+                    link.Record(1, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Sent));
+                else
+                    runtime.Write(new LoggingRecord { Stream = LoggingStreams.App, EventId = "WebView_hostConnected" });
+                runtime.Drain();
+            }
+            Write();
+            fs.FailGzip = journal;
+            fs.FailListFiles = !journal;
+            clock.UtcNow = clock.UtcNow.AddDays(1);
+            Write();
+            Assert.Equal(LoggingPersistenceHealth.Degraded, runtime.Observe().Persistence);
+            fs.FailGzip = fs.FailListFiles = false;
+            Write();
+            Assert.Equal(LoggingFailureReason.WriterFault, runtime.Observe().Reason);
+            clock.UtcNow = clock.UtcNow.AddDays(1);
+            Write();
+            Assert.Equal(LoggingPersistenceHealth.Healthy, runtime.Observe().Persistence);
         }
         [Fact]
         public void FailedBatchesKeepGapsFromDifferentTraceSessionsSeparate()

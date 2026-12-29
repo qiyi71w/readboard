@@ -697,7 +697,10 @@ namespace readboard
             lock (workerLock)
             {
                 if (!IsOperationCurrent(isOperationCurrent))
+                {
+                    sample.Skip(SyncOutcome.Retired);
                     return false;
+                }
                 sample.AllowConfirmation = true;
 
                 dispatch = BuildRecognizedSampleProtocolDispatch(
@@ -707,7 +710,10 @@ namespace readboard
                     observationGeneration);
             }
             if (!IsOperationCurrent(isOperationCurrent))
+            {
+                dispatch.Sample?.Skip(SyncOutcome.Retired);
                 return false;
+            }
             DispatchRecognizedSampleProtocol(
                 dispatch,
                 autoPlayGeneration,
@@ -752,7 +758,10 @@ namespace readboard
                 return false;
             }
             if (!IsOperationCurrent(isOperationCurrent))
+            {
+                sample.Skip(SyncOutcome.Retired);
                 return false;
+            }
             sample.Skip(SyncOutcome.Prime);
             ResolvePendingMove(sample, snapshot.BoardWidth);
             return true;
@@ -872,6 +881,8 @@ namespace readboard
                 {
                     if (!IsOperationCurrent(isOperationCurrent))
                     {
+                        if (recognition != null)
+                            connection?.Record(number, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Retired));
                         DisposeBoardFrame(frame);
                         return false;
                     }
@@ -879,19 +890,14 @@ namespace readboard
                     {
                         if (cacheGeneration != snapshotCacheGeneration)
                         {
+                            if (recognition != null)
+                                connection?.Record(number, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Retired));
                             DisposeBoardFrame(frame);
                             return false;
                         }
                         // A current failure is evidence; a retired attempt is not a capture gap.
                         runtime.FrameRecording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
-                        if (connection != null && recognition != null)
-                        {
-                            BoardSnapshot board = recognition.Snapshot;
-                            connection.Record(number, new SyncEvent(SyncStage.Recognition,
-                                board.IsValid ? SyncOutcome.Ok : SyncOutcome.Invalid, recognitionUs,
-                                Changes: ObserveCells(connection, number, board), Source: board.LastMoveSource,
-                                Cached: recognition.UsedCachedSnapshot, Black: board.BlackStoneCount, White: board.WhiteStoneCount));
-                        }
+
                     }
                     if (recognition == null)
                         return false;
@@ -902,10 +908,9 @@ namespace readboard
                         frame,
                         recognition,
                         sampleStopwatch.Elapsed,
-                        observationGeneration);
+                        observationGeneration,
+                        connection, number, recognitionUs, cacheGeneration);
                     sample.CacheGeneration = cacheGeneration;
-                    sample.Connection = connection;
-                    sample.Number = number;
                 }
                 if (!NeedsBlackRetry(sample, allowBlackRetry))
                     return true;
@@ -973,12 +978,31 @@ namespace readboard
             BoardFrame frame,
             BoardRecognitionResult recognition,
             TimeSpan duration,
-            long observationGeneration)
+            long observationGeneration,
+            JournalConnection connection, long number, long recognitionUs, long cacheGeneration)
         {
             int previousArea = runtimeState.CurrentBoardPixelWidth * runtimeState.CurrentBoardPixelHeight;
             ApplyRecognizedFrame(frame, recognition);
             RecordRecognitionSuccess(runtime, snapshot, frame, recognition.Snapshot);
             UpdateBoardGeometry(frame, snapshot);
+            if (connection != null)
+            {
+                lock (stateLock)
+                {
+                    BoardSnapshot board = recognition.Snapshot;
+                    int changes = -1;
+                    if (cacheGeneration == snapshotCacheGeneration)
+                    {
+                        if (AreaChanged(previousArea))
+                            previousCells = null;
+                        changes = ObserveCells(connection, number, board);
+                    }
+                    connection.Record(number, new SyncEvent(SyncStage.Recognition,
+                        board.IsValid ? SyncOutcome.Ok : SyncOutcome.Invalid, recognitionUs,
+                        Changes: changes, Source: board.LastMoveSource,
+                        Cached: recognition.UsedCachedSnapshot, Black: board.BlackStoneCount, White: board.WhiteStoneCount));
+                }
+            }
             ReplaceRuntimeFrame(frame);
             runtimeState.InitialProbePending = false;
             IWebViewSyncCoordinatorHost webViewHost = runtime.Host as IWebViewSyncCoordinatorHost;
@@ -993,7 +1017,11 @@ namespace readboard
                 recognition.Snapshot,
                 duration,
                 observationGeneration);
-            return new RecognizedSyncSample(previousArea, frame, recognition.Snapshot);
+            return new RecognizedSyncSample(previousArea, frame, recognition.Snapshot)
+            {
+                Connection = connection,
+                Number = number
+            };
         }
 
         private static void RecordCaptureFailure(
@@ -1162,6 +1190,9 @@ namespace readboard
             return frame.Viewport.SourceBounds ?? frame.Viewport.ScreenBounds;
         }
 
+        private bool AreaChanged(int previousArea) => previousArea > 0 &&
+            previousArea != runtimeState.CurrentBoardPixelWidth * runtimeState.CurrentBoardPixelHeight;
+
         private RecognizedSampleProtocolDispatch BuildRecognizedSampleProtocolDispatch(
             SyncCoordinatorHostSnapshot snapshot,
             RecognizedSyncSample sample,
@@ -1171,9 +1202,11 @@ namespace readboard
             RecognizedSampleProtocolDispatch dispatch = new RecognizedSampleProtocolDispatch();
             dispatch.AutoPlaySnapshot = snapshot;
             dispatch.AllowAutoPlay = sample.Snapshot != null && sample.Snapshot.IsValid;
-            if (!firstSample && sample.PreviousArea > 0 && sample.PreviousArea != (runtimeState.CurrentBoardPixelWidth * runtimeState.CurrentBoardPixelHeight))
+            if (!firstSample && AreaChanged(sample.PreviousArea))
             {
-                ResetSyncCaches(false);
+                // A resize resets outbound confirmation but the installed frame belongs to the new area.
+                lock (stateLock)
+                    ResetSyncCachesCore(keepObservation: true);
                 NotifySyncCachesReset(observationGeneration);
                 lock (stateLock)
                     sample.CacheGeneration = snapshotCacheGeneration;
@@ -1209,11 +1242,17 @@ namespace readboard
             outboundProtocolDispatcher.ExecuteBatch(delegate
             {
                 if (isOperationCurrent != null && !IsOperationCurrent(isOperationCurrent))
+                {
+                    dispatch.Sample?.Skip(SyncOutcome.Retired);
                     return;
+                }
                 lock (stateLock)
                 {
                     if (dispatch.Sample != null && dispatch.Sample.CacheGeneration != snapshotCacheGeneration)
+                    {
+                        dispatch.Sample.Skip(SyncOutcome.Retired);
                         return;
+                    }
                 }
                 if (dispatch.ShouldSendClear)
                     outboundProtocolDispatcher.SendMessageWhileSynchronized(protocolAdapter.CreateClearMessage());

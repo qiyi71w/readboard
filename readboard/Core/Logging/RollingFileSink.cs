@@ -17,6 +17,8 @@ namespace readboard
         private readonly object sync = new object();
         private volatile LoggingPersistenceHealth health;
         private volatile bool writerFault;
+        private volatile bool cleanupFault;
+        private long? tornAt;
         private bool opened;
         private DateTime day;
 
@@ -36,19 +38,21 @@ namespace readboard
             activePath = root == null ? null : Path.Combine(root, streamName + ".log");
         }
 
-        public LoggingPersistenceHealth Health => health;
-        public bool HasWriterFault => writerFault;
+        public LoggingPersistenceHealth Health => cleanupFault && health == LoggingPersistenceHealth.Healthy
+            ? LoggingPersistenceHealth.Degraded : health;
+        public bool HasWriterFault => writerFault || cleanupFault;
 
         public void Cleanup()
         {
             if (activePath == null)
                 return;
             lock (sync)
-                TryCleanupLocked();
+                cleanupFault = !CleanupArchivesLocked();
         }
 
-        public bool TryWriteLine(string line)
+        public bool TryWriteBatch(string line, out int committedLines)
         {
+            committedLines = 0;
             if (activePath == null || string.IsNullOrEmpty(line))
                 return false;
             lock (sync)
@@ -68,13 +72,31 @@ namespace readboard
                             return Fault();
                     }
                     opened = true;
+                    if (tornAt.HasValue)
+                    {
+                        if (!fileSystem.TryTruncate(activePath, tornAt.Value))
+                            return Fault();
+                        tornAt = null;
+                    }
                     byte[] payload = Encoding.UTF8.GetBytes(line + "\n");
-                    if ((day != today || fileSystem.GetLength(activePath) + payload.Length > LoggingLimits.RollBytes)
-                        && !TryRollLocked())
-                        return Fault();
+                    long before = fileSystem.GetLength(activePath);
+                    if (day != today || before + payload.Length > LoggingLimits.RollBytes)
+                    {
+                        if (!TryRollLocked())
+                            return Fault();
+                        before = 0;
+                    }
                     day = today;
                     if (!fileSystem.TryAppend(activePath, payload))
+                    {
+                        // An append may have committed several complete JSONL records before failing.
+                        int written = (int)Math.Clamp(fileSystem.GetLength(activePath) - before, 0, payload.Length);
+                        int complete = payload.AsSpan(0, written).LastIndexOf((byte)'\n') + 1;
+                        committedLines = payload.AsSpan(0, complete).Count((byte)'\n');
+                        if (written != complete && !fileSystem.TryTruncate(activePath, before + complete))
+                            tornAt = before + complete;
                         return Fault();
+                    }
                     if (health == LoggingPersistenceHealth.Unavailable)
                     {
                         health = LoggingPersistenceHealth.Healthy;
@@ -131,20 +153,20 @@ namespace readboard
                 return false;
             }
 
-            TryCleanupLocked();
+            cleanupFault = !CleanupArchivesLocked();
             return true;
         }
 
-        private void TryCleanupLocked()
+        private bool CleanupArchivesLocked()
         {
             try
             {
                 List<ArchiveEntry> archives;
                 if (!TryListArchivesLocked(out archives))
                 {
-                    MarkDegradedLocked();
-                    return;
+                    return false;
                 }
+                bool success = true;
                 DateTime cutoff = clock.UtcNow.ToUniversalTime().AddDays(-LoggingLimits.RetentionDays);
                 for (int i = archives.Count - 1; i >= 0; i--)
                 {
@@ -152,7 +174,7 @@ namespace readboard
                     {
                         if (!fileSystem.TryDelete(archives[i].Path))
                         {
-                            MarkDegradedLocked();
+                            success = false;
                             continue;
                         }
                         archives.RemoveAt(i);
@@ -169,17 +191,18 @@ namespace readboard
                 {
                     if (!fileSystem.TryDelete(archives[index].Path))
                     {
-                        MarkDegradedLocked();
+                        success = false;
                         index++;
                         continue;
                     }
                     total -= archives[index].Length;
                     index++;
                 }
+                return success;
             }
-            catch
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                MarkDegradedLocked();
+                return false;
             }
         }
 

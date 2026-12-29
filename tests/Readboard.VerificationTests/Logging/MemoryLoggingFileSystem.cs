@@ -24,6 +24,8 @@ namespace Readboard.VerificationTests.Logging
         private readonly object sync = new object();
         public bool FailCreateDirectory { get; set; }
         public bool FailAppend { get; set; }
+        public int PartialAppendBytes { get; set; }
+        public int FailNextAppends { get; set; }
         public bool FailGzip { get; set; }
         public bool FailDelete { get; set; }
         public bool FailListFiles { get; set; }
@@ -119,6 +121,18 @@ namespace Readboard.VerificationTests.Logging
             BlockAppend?.Wait();
             if (FailAppend)
                 return false;
+            if (FailNextAppends > 0)
+            {
+                FailNextAppends--;
+                return false;
+            }
+            if (PartialAppendBytes > 0)
+            {
+                int count = PartialAppendBytes;
+                PartialAppendBytes = 0;
+                TryAppend(path, bytes.Slice(0, count));
+                return false;
+            }
             lock (sync)
             {
                 string normalized = Normalize(path);
@@ -140,6 +154,18 @@ namespace Readboard.VerificationTests.Logging
                 if (file.ReportedLength.HasValue)
                     file.ReportedLength = file.ReportedLength.Value + bytes.Length;
                 file.LastWriteUtc = DateTime.UtcNow;
+                return true;
+            }
+        }
+
+        public bool TryTruncate(string path, long length)
+        {
+            lock (sync)
+            {
+                if (!files.TryGetValue(Normalize(path), out var file))
+                    return false;
+                if (file.Content.Length > length)
+                    file.Content = file.Content.AsSpan(0, (int)length).ToArray();
                 return true;
             }
         }
