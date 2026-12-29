@@ -277,6 +277,7 @@ namespace readboard
 
         public void EndKeepSync()
         {
+            loggingHandshake?.History?.StopSession();
             bool shouldSignal = false;
             lock (stateLock)
             {

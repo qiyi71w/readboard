@@ -12,9 +12,13 @@ namespace readboard
         private JournalConnection candidate;
         private volatile JournalConnection active;
         internal JournalConnection Active => active;
+        private volatile HistoryControl history;
+        internal CaptureHistory History => history?.History;
 
         internal void Disconnect()
         {
+            history?.History?.Close();
+            history = null;
             advertised = false;
             offer = null;
             candidate = null;
@@ -57,6 +61,17 @@ namespace readboard
 
         public bool TryHandleInbound(string rawLine)
         {
+            if (rawLine != null && rawLine.StartsWith("readboardHistory", StringComparison.Ordinal))
+            {
+                if (active != null && rawLine.Length <= 256)
+                {
+                    history ??= new HistoryControl(runtime, active.Id);
+                    string response = history.Handle(rawLine);
+                    if (response != null)
+                        send(response);
+                }
+                return true;
+            }
             if (rawLine != null && rawLine.StartsWith("readboardJournal", StringComparison.Ordinal))
             {
                 if (!advertised || active != null || rawLine.Length > 256)

@@ -19,6 +19,8 @@ namespace readboard
     internal sealed class BoardFrameGroup
     {
         private const int Magic = 0x01474252; // RBG + version 1
+        private const int SparseMagic = 0x02474252; // journal frame numbers can skip unselected captures
+        private readonly bool sparse;
         private const int MaxRecords = 32;
         private const int MaxGroupBytes = 64 * 1024 * 1024;
         private const int Block = 48; // 16 packed RGB pixels
@@ -29,7 +31,17 @@ namespace readboard
         private int keyBytes;
         private int count;
 
-        public BoardFrameGroup(Guid session) => this.session = session;
+        public BoardFrameGroup(Guid session, bool sparse = false)
+        {
+            this.session = session;
+            this.sparse = sparse;
+        }
+
+        internal long Size => data.Length + SHA256.HashSizeInBytes;
+        internal int Count => count;
+        internal long FirstUtc { get; private set; }
+        internal long LastUtc => previous.UtcTicks;
+        internal long LastNumber => previous.Number;
 
         public long FirstNumber { get; private set; }
         public bool Empty => count == 0;
@@ -37,7 +49,7 @@ namespace readboard
 
         public bool TryAppend(RecordedFrame frame)
         {
-            if (Full || (!Empty && frame.Number != previous.Number + 1))
+            if (Full || (!Empty && (sparse ? frame.Number <= previous.Number : frame.Number != previous.Number + 1)))
                 return false;
 
             BoardFrameKind kind;
@@ -68,7 +80,8 @@ namespace readboard
             if (Empty)
             {
                 FirstNumber = frame.Number;
-                writer.Write(Magic);
+                FirstUtc = frame.UtcTicks;
+                writer.Write(sparse ? SparseMagic : Magic);
                 writer.Write(session.ToByteArray());
                 writer.Write(frame.Region.Source.Width);
                 writer.Write(frame.Region.Source.Height);
@@ -144,7 +157,7 @@ namespace readboard
 
         public static IEnumerable<DecodedBoardFrame> Read(string path)
         {
-            using FileStream file = File.OpenRead(path);
+            using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (file.Length <= 28 + SHA256.HashSizeInBytes || file.Length > MaxGroupBytes)
                 throw new InvalidDataException();
             byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - SHA256.HashSizeInBytes);
@@ -156,7 +169,8 @@ namespace readboard
 
             using MemoryStream stream = new(data, writable: false);
             using BinaryReader reader = new(stream);
-            if (reader.ReadInt32() != Magic)
+            int version = reader.ReadInt32();
+            if (version != Magic && version != SparseMagic)
                 throw new InvalidDataException();
             Guid session = new(reader.ReadBytes(16));
             int width = reader.ReadInt32();
@@ -173,7 +187,7 @@ namespace readboard
                 long relative = reader.ReadInt64();
                 BoardFrameKind kind = (BoardFrameKind)reader.ReadByte();
                 int size = reader.ReadInt32();
-                if (current < 1 || (i > 0 && current != number + 1) || relative < elapsed
+                if (current <= number || (version == Magic && i > 0 && current != number + 1) || relative < elapsed
                     || utc < 0 || utc > DateTime.MaxValue.Ticks || size < 0 || size > stream.Length - stream.Position)
                     throw new InvalidDataException();
                 int start = (int)stream.Position;

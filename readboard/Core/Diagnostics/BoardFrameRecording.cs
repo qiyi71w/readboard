@@ -148,6 +148,11 @@ namespace readboard
                 return;
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, $"{session:N}-{group.FirstNumber:D20}.rbg");
+            Publish(group, path, move, () => revoked);
+        }
+
+        internal static bool Publish(BoardFrameGroup group, string path, Action<string, string> move, Func<bool> cancelled)
+        {
             string staging = path + ".part";
             // Windows allows the rename but denies readers until the decision below.
             // Neither the capture path nor the revoking caller waits on this handle.
@@ -157,14 +162,16 @@ namespace readboard
             {
                 group.WriteTo(output);
                 output.Flush();
-                if (revoked)
-                    return;
+                if (cancelled())
+                    return false;
                 move(staging, path);
                 moved = true;
                 // The volatile read commits this group against RevokeAsync. If revocation
                 // won during the rename, mark only this file for deletion before close.
-                if (revoked)
-                    File.Delete(path);
+                if (!cancelled())
+                    return true;
+                File.Delete(path);
+                return false;
             }
             finally
             {

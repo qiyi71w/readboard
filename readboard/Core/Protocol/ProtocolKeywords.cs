@@ -72,6 +72,11 @@ namespace readboard
         internal const string JournalReady = "readboardJournalReady";
         internal const string JournalAccept = "readboardJournalAccept";
         internal const string JournalFrame = "readboardJournalFrame";
+        internal const string HistoryOpen = "readboardHistoryOpen";
+        internal const string HistoryReady = "readboardHistoryReady";
+        internal const string HistorySet = "readboardHistorySet";
+        internal const string HistoryQuery = "readboardHistoryQuery";
+        internal const string HistoryObserved = "readboardHistoryObserved";
         internal const string LoggingCapability = "readboardLoggingV1";
         internal const string LoggingSet = "readboardLoggingSet";
         internal const string LoggingObserved = "readboardLoggingObserved";

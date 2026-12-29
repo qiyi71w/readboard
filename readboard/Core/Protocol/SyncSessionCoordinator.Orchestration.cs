@@ -381,6 +381,8 @@ namespace readboard
                 Volatile.Write(ref activeContinuousObservationGeneration, observationGeneration);
                 if (StartedSync)
                     Volatile.Write(ref activeKeepObservationGeneration, observationGeneration);
+                if (!StartedSync)
+                    loggingHandshake?.History?.StopSession();
                 continuousSyncThread = null;
                 notifyStop = true;
             }
@@ -845,6 +847,8 @@ namespace readboard
                     cacheGeneration = snapshotCacheGeneration;
                 JournalConnection connection = Journal;
                 long number = connection?.NextFrame() ?? 0;
+                CaptureHistory history = loggingHandshake?.History;
+                long permission = history?.Permission ?? 0;
                 Stopwatch sampleStopwatch = Stopwatch.StartNew();
                 BoardFrame frame = null;
                 BoardRecognitionResult recognition;
@@ -873,7 +877,7 @@ namespace readboard
                 long recognitionUs = connection == null ? 0 : JournalConnection.Elapsed(stageStart);
                 if (recognition == null)
                     connection?.Record(number, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Skipped));
-                if (recognition == null && runtime.FrameRecording == null)
+                if (recognition == null && runtime.FrameRecording == null && permission == 0)
                     return false;
                 sampleStopwatch.Stop();
 
@@ -897,7 +901,8 @@ namespace readboard
                         }
                         // A current failure is evidence; a retired attempt is not a capture gap.
                         runtime.FrameRecording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
-
+                        if (recognition == null && permission != 0 && connection == Journal)
+                            history.Capture(permission, number, frame, null, snapshot.BackgroundSelection?.RequestId, -1, true);
                     }
                     if (recognition == null)
                         return false;
@@ -909,7 +914,7 @@ namespace readboard
                         recognition,
                         sampleStopwatch.Elapsed,
                         observationGeneration,
-                        connection, number, recognitionUs, cacheGeneration);
+                        connection, number, recognitionUs, cacheGeneration, history, permission);
                     sample.CacheGeneration = cacheGeneration;
                 }
                 if (!NeedsBlackRetry(sample, allowBlackRetry))
@@ -979,7 +984,8 @@ namespace readboard
             BoardRecognitionResult recognition,
             TimeSpan duration,
             long observationGeneration,
-            JournalConnection connection, long number, long recognitionUs, long cacheGeneration)
+            JournalConnection connection, long number, long recognitionUs, long cacheGeneration,
+            CaptureHistory history, long permission)
         {
             int previousArea = runtimeState.CurrentBoardPixelWidth * runtimeState.CurrentBoardPixelHeight;
             ApplyRecognizedFrame(frame, recognition);
@@ -996,6 +1002,9 @@ namespace readboard
                         if (AreaChanged(previousArea))
                             previousCells = null;
                         changes = ObserveCells(connection, number, board);
+                        if (permission != 0 && connection == Journal)
+                            history.Capture(permission, number, frame, recognition.Viewport,
+                                snapshot.BackgroundSelection?.RequestId, changes, !board.IsValid);
                     }
                     connection.Record(number, new SyncEvent(SyncStage.Recognition,
                         board.IsValid ? SyncOutcome.Ok : SyncOutcome.Invalid, recognitionUs,
@@ -1386,6 +1395,7 @@ namespace readboard
             lock (stateLock)
                 frame = latestFrame;
             MovePlacementResult result;
+            loggingHandshake?.History?.Placement();
             try
             {
                 result = runtime.PlacementService.Place(new MovePlacementRequest
