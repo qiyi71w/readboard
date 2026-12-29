@@ -631,7 +631,8 @@ namespace readboard
                 writer.Start();
                 void Finish()
                 {
-                    try { writer.Join(150); }
+                    // Leave headroom for thread startup and Windows timer granularity.
+                    try { writer.Join(100); }
                     finally { RequestTerminate(); }
                 }
                 if (clrTerminating)
