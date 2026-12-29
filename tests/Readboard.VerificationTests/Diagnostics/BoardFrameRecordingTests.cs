@@ -159,7 +159,7 @@ namespace Readboard.VerificationTests.Diagnostics
                 var next = BoardFrameRecording.StartAuthorized(directory);
                 Assert.True(next.TryRecord(Board(5), null));
                 await VerificationCompletion.WaitAsync(next.CompleteAsync(), "New permission did not drain.");
-                var fresh = Assert.Single(Groups.SelectMany(BoardFrameGroup.Read).Where(f => f.Session != confirmed.Session));
+                var fresh = Assert.Single(Groups.SelectMany(BoardFrameGroup.Read), f => f.Session != confirmed.Session);
                 Assert.Equal(Board(5).PixelBuffer.Pixels, fresh.Pixels.ToArray());
             }
             finally
