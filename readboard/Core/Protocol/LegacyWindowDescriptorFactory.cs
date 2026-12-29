@@ -77,7 +77,7 @@ namespace readboard
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr handle, out RECT rect);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr handle, StringBuilder title, int maxCount);
 
         [DllImport("user32.dll")]

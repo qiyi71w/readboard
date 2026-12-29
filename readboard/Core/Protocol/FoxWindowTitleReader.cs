@@ -89,7 +89,7 @@ namespace readboard
             return handle != IntPtr.Zero && IsWindow(handle);
         }
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr handle, StringBuilder title, int maxCount);
 
         [DllImport("user32.dll")]
