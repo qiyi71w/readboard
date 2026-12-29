@@ -152,7 +152,7 @@ namespace Readboard.VerificationTests.Capture
             string metadata = fileSystem.ReadAllText(Path.Combine(eventDirectory, "metadata.json"));
             Assert.Contains("\"FrameOmittedReason\":\"png-size-cap\"", metadata);
             Assert.Contains("\"EventName\":\"recognition-success\"", metadata);
-            Assert.Contains("payload=XO.", fileSystem.ReadAllText(Path.Combine(eventDirectory, "recognition.txt")));
+            Assert.DoesNotContain("payload=", fileSystem.ReadAllText(Path.Combine(eventDirectory, "recognition.txt")));
             Assert.Contains("recognition-success", fileSystem.ReadAllText(Path.Combine(@"C:\cap", "debug.log")));
         }
 
@@ -254,7 +254,8 @@ namespace Readboard.VerificationTests.Capture
         public void Dispose_DrainsQueuedEventsBeforeQuotaCleanup()
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();
-            using (BoardDebugDiagnosticsWriter writer = CreateWriter(fileSystem, maxTotalBytes: 1))
+            string root = Path.Combine(LoggingHarness.ContractRoot, "capture");
+            using (BoardDebugDiagnosticsWriter writer = CreateWriter(fileSystem, maxTotalBytes: 1, rootDirectory: root))
             {
                 writer.RecordRecognitionSuccess(CreateRecord(42UL, 7UL));
                 writer.RecordRecognitionSuccess(CreateRecord(43UL, 8UL));
@@ -265,8 +266,8 @@ namespace Readboard.VerificationTests.Capture
                 });
             }
 
-            Assert.Contains("Capture failed.", fileSystem.ReadAllText(Path.Combine(@"C:\cap", "debug.log")));
-            Assert.Single(ListDirectories(fileSystem, @"C:\cap"));
+            Assert.Contains("failure=failed", fileSystem.ReadAllText(Path.Combine(root, "debug.log")));
+            Assert.Single(ListDirectories(fileSystem, root));
         }
 
         [Fact]

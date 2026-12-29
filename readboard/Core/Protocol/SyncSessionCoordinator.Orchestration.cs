@@ -250,12 +250,16 @@ namespace readboard
             int boardPixelWidth = runtimeState.CurrentBoardPixelWidth;
             if (snapshot.SyncMode == SyncMode.Yike && !TryResolveYikePlacementBoardPixelWidth(out boardPixelWidth))
             {
+                Journal?.Record(0, new SyncEvent(SyncStage.Pending, SyncOutcome.Skipped, Verify: request.VerifyMove));
                 RecordPlacementSkipped(GetRuntimeDependencies(), snapshot, request, YikeGeometryUnavailableFailureReason);
                 TrySendPlaceProtocolError(GetRuntimeDependencies(), YikeGeometryUnavailableFailureReason);
                 return PlaceRequestExecutionResult.CreateResponse(false);
             }
             if (!TryQueuePendingMove(request, boardPixelWidth, boardWidth))
+            {
+                Journal?.Record(0, new SyncEvent(SyncStage.Pending, SyncOutcome.Rejected, Verify: request.VerifyMove));
                 return PlaceRequestExecutionResult.NoResponse;
+            }
             return WaitForPendingMoveResult();
         }
 
@@ -270,7 +274,7 @@ namespace readboard
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Trace.TraceError(ex.ToString());
+                System.Diagnostics.Trace.TraceError(LoggingProjection.Failure(ex));
             }
         }
 
@@ -742,13 +746,15 @@ namespace readboard
             }
             if (sample.Snapshot == null || !sample.Snapshot.IsValid)
             {
+                sample.Skip(SyncOutcome.Invalid);
                 if (showMessages && IsOperationCurrent(isOperationCurrent))
                     runtime.Host.ShowRecognitionFailureMessage();
                 return false;
             }
             if (!IsOperationCurrent(isOperationCurrent))
                 return false;
-            ResolvePendingMove(sample.Snapshot, snapshot.BoardWidth);
+            sample.Skip(SyncOutcome.Prime);
+            ResolvePendingMove(sample, snapshot.BoardWidth);
             return true;
         }
 
@@ -828,11 +834,36 @@ namespace readboard
                 long cacheGeneration;
                 lock (stateLock)
                     cacheGeneration = snapshotCacheGeneration;
+                JournalConnection connection = Journal;
+                long number = connection?.NextFrame() ?? 0;
                 Stopwatch sampleStopwatch = Stopwatch.StartNew();
-                BoardFrame frame = CaptureFrame(runtime, snapshot, isOperationCurrent);
-                BoardRecognitionResult recognition = frame == null
-                    ? null
-                    : RecognizeFrame(runtime, snapshot, frame, isOperationCurrent);
+                BoardFrame frame = null;
+                BoardRecognitionResult recognition;
+                long stageStart = Stopwatch.GetTimestamp();
+                try
+                {
+                    frame = CaptureFrame(runtime, snapshot, isOperationCurrent, out var captureFailure);
+                    connection?.Record(number, new SyncEvent(SyncStage.Capture,
+                        frame != null ? SyncOutcome.Ok : IsOperationCurrent(isOperationCurrent) ? SyncOutcome.Failed : SyncOutcome.Retired,
+                        JournalConnection.Elapsed(stageStart), Path: (int)(frame?.CapturePath ?? CapturePathKind.Unknown),
+                        Failure: (int)captureFailure));
+                    stageStart = Stopwatch.GetTimestamp();
+                    BoardRecognitionFailureKind failure = BoardRecognitionFailureKind.None;
+                    recognition = frame == null ? null : RecognizeFrame(runtime, snapshot, frame, isOperationCurrent, out failure);
+                    if (frame != null && recognition == null)
+                        connection?.Record(number, new SyncEvent(SyncStage.Recognition,
+                            IsOperationCurrent(isOperationCurrent) ? SyncOutcome.Failed : SyncOutcome.Retired,
+                            JournalConnection.Elapsed(stageStart), Failure: (int)failure));
+                }
+                catch
+                {
+                    connection?.Record(number, new SyncEvent(frame == null ? SyncStage.Capture : SyncStage.Recognition,
+                        SyncOutcome.Exception, JournalConnection.Elapsed(stageStart)));
+                    throw;
+                }
+                long recognitionUs = connection == null ? 0 : JournalConnection.Elapsed(stageStart);
+                if (recognition == null)
+                    connection?.Record(number, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Skipped));
                 if (recognition == null && runtime.FrameRecording == null)
                     return false;
                 sampleStopwatch.Stop();
@@ -853,6 +884,14 @@ namespace readboard
                         }
                         // A current failure is evidence; a retired attempt is not a capture gap.
                         runtime.FrameRecording?.TryRecord(frame, recognition?.Viewport, snapshot.BackgroundSelection?.RequestId);
+                        if (connection != null && recognition != null)
+                        {
+                            BoardSnapshot board = recognition.Snapshot;
+                            connection.Record(number, new SyncEvent(SyncStage.Recognition,
+                                board.IsValid ? SyncOutcome.Ok : SyncOutcome.Invalid, recognitionUs,
+                                Changes: ObserveCells(connection, number, board), Source: board.LastMoveSource,
+                                Cached: recognition.UsedCachedSnapshot, Black: board.BlackStoneCount, White: board.WhiteStoneCount));
+                        }
                     }
                     if (recognition == null)
                         return false;
@@ -865,9 +904,12 @@ namespace readboard
                         sampleStopwatch.Elapsed,
                         observationGeneration);
                     sample.CacheGeneration = cacheGeneration;
+                    sample.Connection = connection;
+                    sample.Number = number;
                 }
                 if (!NeedsBlackRetry(sample, allowBlackRetry))
                     return true;
+                sample.Skip(SyncOutcome.Retry);
             }
             return false;
         }
@@ -875,9 +917,11 @@ namespace readboard
         private BoardFrame CaptureFrame(
             SyncSessionRuntimeDependencies runtime,
             SyncCoordinatorHostSnapshot snapshot,
-            Func<bool> isOperationCurrent)
+            Func<bool> isOperationCurrent,
+            out BoardCaptureFailureKind failure)
         {
             BoardCaptureResult captureResult = runtime.CaptureService.Capture(CreateCaptureRequest(runtime, snapshot));
+            failure = captureResult?.FailureKind ?? BoardCaptureFailureKind.CaptureFailed;
             if (!IsOperationCurrent(isOperationCurrent))
             {
                 if (captureResult != null && captureResult.Frame != null)
@@ -901,10 +945,12 @@ namespace readboard
             SyncSessionRuntimeDependencies runtime,
             SyncCoordinatorHostSnapshot snapshot,
             BoardFrame frame,
-            Func<bool> isOperationCurrent)
+            Func<bool> isOperationCurrent,
+            out BoardRecognitionFailureKind failure)
         {
             BoardRecognitionResult recognition = runtime.RecognitionService.Recognize(
                 new BoardRecognitionRequest(snapshot.Thresholds) { Frame = frame });
+            failure = recognition?.FailureKind ?? BoardRecognitionFailureKind.RecognitionFailed;
             if (!IsOperationCurrent(isOperationCurrent))
             {
                 DisposeBoardFrame(frame);
@@ -1142,11 +1188,11 @@ namespace readboard
                     ResolveSelectedWindowHandle(snapshot),
                     IncludeWindowHandle(snapshot.SyncMode));
             }
-            ResolvePendingMove(sample.Snapshot, snapshot.BoardWidth);
+            ResolvePendingMove(sample, snapshot.BoardWidth);
             if (sample.Snapshot != null && sample.Snapshot.IsValid)
-            {
                 dispatch.Sample = sample;
-            }
+            else
+                sample.Skip(SyncOutcome.Invalid);
             return dispatch;
         }
 
@@ -1181,9 +1227,11 @@ namespace readboard
                         dispatch.Sample.Snapshot, dispatch.Sample);
                     if (batch != null)
                     {
-                        outboundBoardSnapshotEmitter.EmitWhileSynchronized(batch);
+                        EmitRecordedBatch(batch, dispatch.Sample);
                         boardSnapshotSent = true;
                     }
+                    else
+                        dispatch.Sample.Skip(dispatch.Sample.OutboundConsumed ? SyncOutcome.Unchanged : SyncOutcome.Skipped);
                 }
                 ApplyAutoPlaySnapshotWhileSynchronized(
                     dispatch.AutoPlaySnapshot,
@@ -1268,7 +1316,7 @@ namespace readboard
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Trace.TraceError(ex.ToString());
+                System.Diagnostics.Trace.TraceError(LoggingProjection.Failure(ex));
             }
         }
 
@@ -1284,6 +1332,8 @@ namespace readboard
             BoardFrame placementFrame = ResolvePlacementFrame(snapshot);
             if (placementFrame == null)
             {
+                pendingConnection?.Record(0, new SyncEvent(SyncStage.Attempt, SyncOutcome.Skipped, Move: pendingId,
+                    Failure: (int)MovePlacementFailureKind.MissingFrame));
                 if (snapshot != null && snapshot.SyncMode == SyncMode.Yike && IsOperationCurrent(isOperationCurrent))
                 {
                     RecordPlacementSkipped(runtime, snapshot, request, YikeGeometryUnavailableFailureReason);
@@ -1292,13 +1342,31 @@ namespace readboard
                 return false;
             }
 
-            MovePlacementResult result = runtime.PlacementService.Place(new MovePlacementRequest
+            long start = Stopwatch.GetTimestamp();
+            long frame;
+            lock (stateLock)
+                frame = latestFrame;
+            MovePlacementResult result;
+            try
             {
-                Frame = placementFrame,
-                Move = new MoveRequest { X = request.X, Y = request.Y, VerifyMove = request.VerifyMove },
-                BringTargetToFront = snapshot.SyncMode == SyncMode.Foreground,
-                ShouldCancel = delegate { return !IsOperationCurrent(isOperationCurrent); }
-            });
+                result = runtime.PlacementService.Place(new MovePlacementRequest
+                {
+                    Frame = placementFrame,
+                    Move = new MoveRequest { X = request.X, Y = request.Y, VerifyMove = request.VerifyMove },
+                    BringTargetToFront = snapshot.SyncMode == SyncMode.Foreground,
+                    ShouldCancel = delegate { return !IsOperationCurrent(isOperationCurrent); }
+                });
+            }
+            catch
+            {
+                pendingConnection?.Record(frame, new SyncEvent(SyncStage.Attempt, SyncOutcome.Exception,
+                    JournalConnection.Elapsed(start), pendingId));
+                throw;
+            }
+            pendingConnection?.Record(frame, new SyncEvent(SyncStage.Attempt,
+                result?.Success == true ? SyncOutcome.Ok : SyncOutcome.Failed, JournalConnection.Elapsed(start), pendingId,
+                Path: (int)(result?.PlacementPath ?? PlacementPathKind.Unknown),
+                Failure: (int)(result?.FailureKind ?? MovePlacementFailureKind.PlacementFailed)));
             RecordPlacementResult(runtime, snapshot, placementFrame, result);
             if (result != null && result.Success)
             {
@@ -1856,6 +1924,10 @@ namespace readboard
             public BoardSnapshot Snapshot { get; private set; }
             public long CacheGeneration { get; set; }
             public bool AllowConfirmation { get; set; }
+            public JournalConnection Connection { get; set; }
+            public long Number { get; set; }
+            public bool Stable { get; set; }
+            public void Skip(SyncOutcome reason) => Connection?.Record(Number, new SyncEvent(SyncStage.Dispatch, reason));
             public bool OutboundConsumed { get; set; }
         }
 

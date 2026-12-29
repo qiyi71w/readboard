@@ -91,23 +91,33 @@ namespace readboard
             Complete(success);
         }
 
-        public void Observe(BoardSnapshot snapshot, int boardWidth)
+        public SyncOutcome? Observe(BoardSnapshot snapshot, int boardWidth)
         {
             if (phase != Phase.Confirming)
-                return;
+                return null;
             if (HasTimedOut())
+            {
                 Complete(false);
-            else if (IsMoveVisible(snapshot, boardWidth))
+                return SyncOutcome.Timeout;
+            }
+            if (IsMoveVisible(snapshot, boardWidth))
+            {
                 Complete(true);
-            else if (snapshot != null && snapshot.IsValid
+                return SyncOutcome.Visible;
+            }
+            if (snapshot != null && snapshot.IsValid
                 && clock.GetElapsedTime(verificationStartedTimestamp) >= VerificationWindow)
             {
                 // Elapsed time alone never authorizes another physical attempt.
                 if (attemptsRemaining <= 0)
+                {
                     Complete(false);
-                else
-                    phase = Phase.Ready;
+                    return SyncOutcome.Absent;
+                }
+                phase = Phase.Ready;
+                return SyncOutcome.Retry;
             }
+            return SyncOutcome.Waiting;
         }
 
         public void Cancel()

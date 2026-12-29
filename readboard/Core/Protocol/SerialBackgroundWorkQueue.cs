@@ -76,7 +76,7 @@ namespace readboard
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Trace.TraceError(ex.ToString());
+                    System.Diagnostics.Trace.TraceError(LoggingProjection.Failure(ex));
                 }
             }
         }

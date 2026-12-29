@@ -7,6 +7,22 @@ namespace readboard
         private readonly LaunchOptions launchOptions;
         private readonly LoggingRuntime runtime;
         private readonly Action<string> send;
+        private bool advertised;
+        private string offer;
+        private JournalConnection candidate;
+        private volatile JournalConnection active;
+        internal JournalConnection Active => active;
+
+        internal void Disconnect()
+        {
+            advertised = false;
+            offer = null;
+            candidate = null;
+            if (active != null && active.Sending != 0)
+                active.Record(active.Sending, new SyncEvent(SyncStage.Dispatch, SyncOutcome.Disconnected));
+            active = null;
+            runtime?.Disconnect();
+        }
 
         public LoggingHandshakeController(
             LaunchOptions launchOptions,
@@ -35,11 +51,33 @@ namespace readboard
                 return;
             }
 
+            advertised = launchOptions.LoggingKind == LoggingLaunchKind.Contract && runtime.LogRoot != null;
             send(LoggingWireContract.FormatCapability(capability));
         }
 
         public bool TryHandleInbound(string rawLine)
         {
+            if (rawLine != null && rawLine.StartsWith("readboardJournal", StringComparison.Ordinal))
+            {
+                if (!advertised || active != null || rawLine.Length > 256)
+                    return true;
+                string[] fields = rawLine.Split(' ');
+                if (fields.Length == 3 && fields[0] == ProtocolKeywords.JournalOpen
+                    && fields[1] == runtime.ProcessSessionId && LoggingWireContract.IsOpaqueId(fields[2])
+                    && fields[2].Length <= 64)
+                {
+                    candidate = runtime.Offer();
+                    offer = FormattableString.Invariant($" {fields[1]} {fields[2]} {runtime.Run} {candidate.Id}");
+                    send(ProtocolKeywords.JournalReady + offer);
+                }
+                else if (offer != null && rawLine == ProtocolKeywords.JournalAccept + offer)
+                {
+                    runtime.Activate(candidate);
+                    active = candidate;
+                    offer = null;
+                }
+                return true;
+            }
             if (!LoggingWireContract.IsLoggingControlLine(rawLine))
                 return false;
 

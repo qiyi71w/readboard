@@ -87,12 +87,31 @@ readboard.exe yzy <aiTime> <playouts> <firstPolicy> <transport> <language> <tcpP
 
 启用宿主诊断（`--diagnostics on` 或现有 `readboardLoggingSet` 控制）后，ReadBoard 的 `app.log` 记录以下事件：
 
-- `fox.autoplay.window`：窗口／房间识别上下文变化、绑定失效、前后句柄和窗口修订号。
-- `fox.autoplay.players`：正式采样或每秒最多一次的缓存旁路观察；包含 `sampled`、`cachedColor`、`observedColor`、玩家数量及 `reader` 诊断字符串。绑定读取成功时，`reader` 包含 `binding=matched`、`hwnd`、`room`、`list`、`players`，其中 `room` 是房间面板 HWND；读取失败时记录 `binding=unmatched/changed/incomplete-seats/error`，`error` 另附异常类型。旁路观察只用于日志，不更新识别缓存，也不授予落子权限；关闭诊断即停止额外读取。
+- `fox.autoplay.window`：窗口修订号、绑定失效、窗口类型及房间状态变化。
+- `fox.autoplay.players`：正式采样或每秒最多一次的缓存旁路观察。`sampled=false` 且 `cachedColor` 与 `observedColor` 不同时，可对照识别状态和玩家数判断缓存与当前读取是否一致。旁路观察不更新缓存或授权；关闭诊断即停止额外读取。
 - `fox.autoplay.request`：Control Center 请求授权时的模式、启用状态、同步门禁、颜色和识别状态。
-- `fox.autoplay.play-dispatched`：协调器实际调用协议分发后的颜色、模式及计算参数；不代表宿主已接收或执行。
+- `fox.autoplay.play-dispatched`：协议分发后的颜色和模式，不表示宿主已接收或执行。
 
-昵称不写入日志；玩家座位通过已配置身份的 `observedColor` 表达。事件外层的 `room` 是按 `UserText` 标记的房间 token，导出时遵循宿主隐私处理，与 `reader` 内的房间面板 HWND 不同。换房复现应从旧房间开始录制，保留新房间稳定后的数秒记录。若 `sampled=false` 且 `cachedColor` 与 `observedColor` 不同，即取得缓存与当前读取结果不一致的证据；绑定读取成功时可核对 `reader` 中的 `room/list` 句柄，失败时先检查 `binding` 原因。额外 UI Automation 读取会影响采样时序，诊断版复现失败不能排除竞态。
+### Helper text journal
+
+A host that supports the journal supplies a dedicated absolute `--log-dir` for ReadBoard. Keep it separate from historical logs and from the host journal. Launch and V1 controls retain their exact field counts: capability 7, set 5, observed 9, including the command. Match each observed reply to the current process and latest request. Only the helper-generated `processSessionId` identifies V1 records. The helper projects known event keys, counts, flags, colors and error categories before enqueueing. Host session IDs, launch values, room tokens, nicknames, free text, exception messages and protocol bodies are omitted. The V1 active files remain `app.log`, `trace.log` and `crash.log`. On first write, an older active file is moved intact to `history/`; projected volumes use the V1 UTC archive name with a numeric suffix starting at 1000000000. The existing `capture` control and event directory remain separate. Text controls and journal negotiation grant no image permission.
+
+After V1 capability, a journal-aware host may probe the current connection. Use one ASCII space between fields. For example:
+
+```text
+> readboardJournalOpen helperA request1
+< readboardJournalReady helperA request1 1798533109721133577 1
+> readboardJournalAccept helperA request1 1798533109721133577 1
+< readboardJournalFrame 1798533109721133577 1 2
+```
+
+`>` is host to helper, `<` is helper to host. Open repeats the process ID and supplies a fresh opaque request (1–64 ASCII letters, digits, `_` or `-`). Ready echoes both and adds the helper run and connection. Only accept the latest matching offer on this transport. Send Accept with those exact four fields. Ignore late replies after timeout or disconnect. Without acceptance, including on older peers, continue the ordinary protocol. Each negotiated header immediately precedes its complete board batch, including any context and force-rebuild lines, through `end`. Discard incomplete batches and pending associations on disconnect. Treat run as a decimal integer, not a JavaScript Number. Never subtract host and helper monotonic times.
+
+Read `journal-v1/{daily|trace}.YYYY-MM-DD.<run>.<index>.jsonl[.gz]` by channel, run and increasing index. The date is local; run anchors UTC Unix nanoseconds. For a compressed and plain copy of one segment, read the sealed compressed copy once. Ignore `.part`. Each UTF-8 line has `seq` (shared increasing sequence), `us` (monotonic microseconds since helper start), `session`, `connection`, `frame` and `event`. Session 0 is daily; each trace activation gets a separate nonzero session. Frame 0 means no frame. Join by run, connection and frame. A final `null` seals the segment. Preserve complete lines before a damaged tail; a live volume can still be open. Treat historical bytes as untrusted input.
+
+`event.sync` contains `stage`, `outcome`, `duration_us` and stage-specific numbers and flags. Capture and recognition report their own path or failure enum codes. Recognition counts black and white stones, reports `source` and `cached`, and counts changed intersections against the previous valid observation in the same cache generation (`changes=-1` without a baseline). Dispatch distinguishes `prime`, `retry`, `invalid`, `skipped`, `unchanged`, `sent` and `stable_sent`; the last two describe transport output, not host adoption. `rows` counts board rows. Follow `move` from `pending` through each `attempt`, optional `confirmation` and `result`; only `visible` reports the observed stone. Confirmation and result durations start at queue admission. `authorization` records changes to play authorization. Trace also includes inbound command categories.
+
+Per channel, a bounded queue of 4096 fixed-size entries reserves half its capacity for outcomes over routine detail. `event.gap` reports `count`, `first_us`, `last_us` and `reason` (`overload` or `storage`). Session 18446744073709551615 denotes unassigned loss under extreme churn. V1 observed health and drop counts include the journal. A failed write leaves a readable prefix and resumes in another segment. Separate 100 MiB budgets, 10 MiB volumes and seven-day cleanup target a week of daily history; volume and storage failures can shorten coverage. Rotation, compression and cleanup run on the writers.
 
 ### 启动顺序
 

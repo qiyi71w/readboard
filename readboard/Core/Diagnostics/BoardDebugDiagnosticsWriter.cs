@@ -32,6 +32,7 @@ namespace readboard
     internal sealed class BoardDebugDiagnosticsWriterOptions
     {
         public string RootDirectory { get; set; }
+        public string ProcessSessionId { get; set; }
         public Func<bool> IsEnabled { get; set; }
         public ILoggingClock Clock { get; set; }
         public ILoggingFileSystem FileSystem { get; set; }
@@ -46,6 +47,8 @@ namespace readboard
         public const string PngSizeCapReason = "png-size-cap";
 
         private readonly string rootDirectory;
+        private readonly string processSessionId;
+        private bool startedLog;
         private readonly Func<bool> isEnabled;
         private readonly ILoggingClock clock;
         private readonly ILoggingFileSystem fileSystem;
@@ -81,6 +84,7 @@ namespace readboard
                 throw new ArgumentNullException("isEnabled");
 
             rootDirectory = options.RootDirectory;
+            processSessionId = options.ProcessSessionId;
             isEnabled = options.IsEnabled;
             clock = options.Clock ?? new SystemLoggingClock();
             fileSystem = options.FileSystem ?? new RealLoggingFileSystem();
@@ -196,7 +200,7 @@ namespace readboard
             }
             catch (Exception ex)
             {
-                Trace.WriteLine("Failed to enqueue readboard debug diagnostics: " + ex);
+                Trace.WriteLine(LoggingProjection.Failure(ex));
                 return false;
             }
         }
@@ -257,7 +261,7 @@ namespace readboard
                 }
                 catch (Exception ex)
                 {
-                    Trace.WriteLine("Failed to write readboard debug diagnostics: " + ex);
+                    Trace.WriteLine(LoggingProjection.Failure(ex));
                     ReportHealth(LoggingPersistenceHealth.Degraded);
                 }
                 finally
@@ -320,7 +324,15 @@ namespace readboard
                 ReportHealth(LoggingPersistenceHealth.Degraded);
             }
 
-            if (!fileSystem.TryAppend(Path.Combine(rootDirectory, "debug.log"), EncodeUtf8(pendingWrite.LogLine)))
+            string log = Path.Combine(rootDirectory, "debug.log");
+            if (!startedLog && fileSystem.FileExists(log) && !fileSystem.StartsWith(log, "v1 "u8)
+                && !fileSystem.TryMove(log, Path.Combine(rootDirectory, "debug." + Guid.NewGuid().ToString("N") + ".history")))
+            {
+                ReportHealth(LoggingPersistenceHealth.Degraded);
+                return;
+            }
+            startedLog = true;
+            if (!fileSystem.TryAppend(log, EncodeUtf8(pendingWrite.LogLine)))
                 ReportHealth(LoggingPersistenceHealth.Degraded);
 
             CleanupQuota();
@@ -501,19 +513,28 @@ namespace readboard
                 + eventName;
         }
 
-        private static object CreateMetadata(string eventName, DateTime timestampUtc, BoardDebugDiagnosticRecord record)
+        private static string FailureCategory(BoardDebugDiagnosticRecord record) => record?.FailureReason switch
+        {
+            null or "" => null,
+            SyncSessionCoordinator.YikeGeometryUnavailableFailureReason => "geometry-unavailable",
+            "PostMessage placement failed." => "post-message-failed",
+            _ => "failed"
+        };
+
+        private object CreateMetadata(string eventName, DateTime timestampUtc, BoardDebugDiagnosticRecord record)
         {
             BoardFrame frame = record == null ? null : record.Frame;
             BoardSnapshot snapshot = record == null ? null : record.Snapshot;
             return new
             {
                 EventName = eventName,
+                ProcessSessionId = processSessionId,
                 TimestampUtc = timestampUtc.ToString("o", CultureInfo.InvariantCulture),
                 SyncMode = record == null ? null : record.SyncMode.ToString(),
                 BoardWidth = record == null ? 0 : record.BoardWidth,
                 BoardHeight = record == null ? 0 : record.BoardHeight,
                 CapturePath = record == null ? null : record.CapturePath.ToString(),
-                FailureReason = record == null ? null : record.FailureReason,
+                FailureReason = FailureCategory(record),
                 FrameWidth = ResolveFrameWidth(frame),
                 FrameHeight = ResolveFrameHeight(frame),
                 FrameSignature = ResolveFrameSignature(frame),
@@ -537,7 +558,6 @@ namespace readboard
         private static string FormatRecognition(BoardSnapshot snapshot)
         {
             StringBuilder builder = new StringBuilder();
-            builder.AppendLine("payload=" + (snapshot.Payload ?? string.Empty));
             builder.AppendLine("valid=" + snapshot.IsValid);
             builder.AppendLine("black=" + snapshot.BlackStoneCount.ToString(CultureInfo.InvariantCulture));
             builder.AppendLine("white=" + snapshot.WhiteStoneCount.ToString(CultureInfo.InvariantCulture));
@@ -569,13 +589,13 @@ namespace readboard
 
         private static string FormatLogLine(string eventName, DateTime timestampUtc, BoardDebugDiagnosticRecord record)
         {
-            return timestampUtc.ToString("o", CultureInfo.InvariantCulture)
+            return "v1 " + timestampUtc.ToString("o", CultureInfo.InvariantCulture)
                 + " "
                 + eventName
                 + " mode="
                 + (record == null ? string.Empty : record.SyncMode.ToString())
                 + " failure="
-                + (record == null ? string.Empty : record.FailureReason ?? string.Empty)
+                + FailureCategory(record)
                 + " placement="
                 + FormatBoardCoordinate(record)
                 + " client="

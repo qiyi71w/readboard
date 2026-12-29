@@ -15,8 +15,10 @@ namespace readboard
         private readonly ILoggingClock clock;
         private readonly ILoggingFileSystem fileSystem;
         private readonly object sync = new object();
-        private LoggingPersistenceHealth health;
-        private bool writerFault;
+        private volatile LoggingPersistenceHealth health;
+        private volatile bool writerFault;
+        private bool opened;
+        private DateTime day;
 
         public RollingFileSink(
             string streamName,
@@ -34,23 +36,8 @@ namespace readboard
             activePath = root == null ? null : Path.Combine(root, streamName + ".log");
         }
 
-        public LoggingPersistenceHealth Health
-        {
-            get
-            {
-                lock (sync)
-                    return health;
-            }
-        }
-
-        public bool HasWriterFault
-        {
-            get
-            {
-                lock (sync)
-                    return writerFault;
-            }
-        }
+        public LoggingPersistenceHealth Health => health;
+        public bool HasWriterFault => writerFault;
 
         public void Cleanup()
         {
@@ -64,41 +51,48 @@ namespace readboard
         {
             if (activePath == null || string.IsNullOrEmpty(line))
                 return false;
-
             lock (sync)
             {
-                if (health == LoggingPersistenceHealth.Unavailable)
-                    return false;
                 try
                 {
-                    if (fileSystem.GetLength(activePath) >= LoggingLimits.RollBytes
-                        && !TryRollLocked())
+                    DateTime today = clock.UtcNow.ToLocalTime().Date;
+                    if (!opened && fileSystem.FileExists(activePath))
                     {
-                        MarkDegradedLocked();
+                        if (fileSystem.StartsWith(activePath, "{\"projection\":1,"u8))
+                        {
+                            if (!TryRollLocked())
+                                return Fault();
+                        }
+                        else if (!fileSystem.TryMove(activePath, Path.Combine(root, "history",
+                            streamName + "." + Guid.NewGuid().ToString("N") + ".log")))
+                            return Fault();
                     }
-                }
-                catch
-                {
-                    MarkDegradedLocked();
-                    return false;
-                }
-            }
-
-            try
-            {
-                byte[] payload = Encoding.UTF8.GetBytes(line + "\n");
-                if (fileSystem.TryAppend(activePath, payload))
+                    opened = true;
+                    byte[] payload = Encoding.UTF8.GetBytes(line + "\n");
+                    if ((day != today || fileSystem.GetLength(activePath) + payload.Length > LoggingLimits.RollBytes)
+                        && !TryRollLocked())
+                        return Fault();
+                    day = today;
+                    if (!fileSystem.TryAppend(activePath, payload))
+                        return Fault();
+                    if (health == LoggingPersistenceHealth.Unavailable)
+                    {
+                        health = LoggingPersistenceHealth.Healthy;
+                        writerFault = false;
+                    }
                     return true;
-                lock (sync)
-                    MarkUnavailableLocked();
-                return false;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return Fault();
+                }
             }
-            catch
-            {
-                lock (sync)
-                    MarkDegradedLocked();
-                return false;
-            }
+        }
+
+        private bool Fault()
+        {
+            MarkUnavailableLocked();
+            return false;
         }
 
         private bool TryRollLocked()
@@ -114,8 +108,9 @@ namespace readboard
             string stamp = clock.UtcNow.ToUniversalTime().ToString(
                 "yyyyMMddTHHmmssZ",
                 CultureInfo.InvariantCulture);
-            string destination = Path.Combine(archiveDirectory, streamName + "." + stamp + ".log.gz");
-            int suffix = 1;
+            // Reserve a numeric suffix range compatible with the V1 archive parser.
+            int suffix = 1000000000;
+            string destination = Path.Combine(archiveDirectory, streamName + "." + stamp + "-1000000000.log.gz");
             while (fileSystem.FileExists(destination))
             {
                 destination = Path.Combine(
@@ -205,7 +200,10 @@ namespace readboard
                 string name = Path.GetFileName(path);
                 if (name == null
                     || !name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                    || !name.EndsWith(".log.gz", StringComparison.OrdinalIgnoreCase))
+                    || !name.EndsWith(".log.gz", StringComparison.OrdinalIgnoreCase)
+                    || name.Length != prefix.Length + 34
+                    || !int.TryParse(name.AsSpan(prefix.Length + 17, 10), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out int generation) || generation < 1000000000)
                 {
                     continue;
                 }

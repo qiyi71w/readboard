@@ -6,6 +6,9 @@ using System.Threading;
 using Xunit;
 using readboard;
 using Readboard.VerificationTests.Support;
+using Readboard.VerificationTests.Logging;
+using System.Linq;
+using System.Text.Json;
 
 namespace Readboard.VerificationTests.Protocol
 {
@@ -311,6 +314,60 @@ namespace Readboard.VerificationTests.Protocol
             }
         }
 
+        [Fact]
+        public void NegotiatedHeadersMatchOnlySentFramesAcrossFailuresAndStableConfirmation()
+        {
+            var fs = new MemoryLoggingFileSystem();
+            var options = LoggingHarness.Contract(true);
+            using var logs = LoggingHarness.Start(options, fs);
+            var transport = new RecordingTransport();
+            using var coordinator = new SyncSessionCoordinator(transport, new LegacyProtocolAdapter());
+            coordinator.AttachLoggingHandshake(new LoggingHandshakeController(options, logs, coordinator.SendLine));
+            var host = new TestSyncCoordinatorHost(CreateSnapshot(SyncMode.Foreground, IntPtr.Zero));
+            var samples = new DeterministicSampleController();
+            samples.CaptureFactory = step => step == 2
+                ? BoardCaptureResult.CreateFailure(BoardCaptureFailureKind.WindowUnavailable, "PRIVATE_MARK")
+                : BoardCaptureResult.CreateSuccess(CreateFrame(), CapturePathKind.PixelBuffer);
+            samples.RecognitionFactory = step => step == 3
+                ? BoardRecognitionResult.CreateFailure(BoardRecognitionFailureKind.InvalidBoardArea, "PRIVATE_MARK")
+                : Create3x3Result(CreateGenericTargetBoard(), LastMoveSource.Deviation);
+            samples.ArmGate(6);
+            coordinator.AttachRuntime(CreateRuntime(host, samples, samples));
+            coordinator.Start();
+            coordinator.NotifyReady(false);
+            transport.Emit("readboardJournalOpen " + options.ProcessSessionId + " current");
+            string ready = transport.SentLines.Last();
+            transport.Emit(ready.Replace("Ready", "Accept"));
+            Assert.True(coordinator.TryStartKeepSync());
+            try
+            {
+                samples.WaitForStepStarted(6);
+                string prefix = "readboardJournalFrame " + logs.Run + " 1 ";
+                Assert.Equal(new[] { prefix + "2", prefix + "5" }, transport.SentLines.Where(line => line.StartsWith(prefix)));
+                Assert.Equal(2, transport.CountLines("end"));
+                logs.Drain();
+                string text = fs.ReadAllText(Assert.Single(fs.ListFiles(Path.Combine(logs.LogRoot, "journal-v1"))));
+                Assert.DoesNotContain("PRIVATE_MARK", text);
+                var records = text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+                JsonElement Stage(int number, string stage) => Assert.Single(records, r =>
+                    r.GetProperty("frame").GetInt32() == number && r.GetProperty("event").GetProperty("sync")
+                    .GetProperty("stage").GetString() == stage).GetProperty("event").GetProperty("sync");
+                Assert.Equal("prime", Stage(1, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal("sent", Stage(2, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal(2, Stage(3, "capture").GetProperty("failure").GetInt32());
+                Assert.Equal(3, Stage(4, "recognition").GetProperty("failure").GetInt32());
+                Assert.Equal(0, Stage(5, "recognition").GetProperty("changes").GetInt32());
+                Assert.Equal("deviation", Stage(5, "recognition").GetProperty("source").GetString());
+                Assert.Equal("stable_sent", Stage(5, "dispatch").GetProperty("outcome").GetString());
+                Assert.Equal("unchanged", Stage(6, "dispatch").GetProperty("outcome").GetString());
+            }
+            finally
+            {
+                coordinator.StopSyncSession();
+                samples.ReleaseAll();
+            }
+        }
         [Fact]
         public void KeepSync_InvalidOrFailedRecognition_DoesNotConfirmOrEmit()
         {

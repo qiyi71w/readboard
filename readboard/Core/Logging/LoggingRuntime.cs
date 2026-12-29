@@ -42,6 +42,7 @@ namespace readboard
         private LoggingToggle trace;
         private LoggingPersistenceHealth captureHealth = LoggingPersistenceHealth.Healthy;
         private LoggingFailureReason launchReason;
+        private volatile LoggingPersistenceHealth probeHealth = LoggingPersistenceHealth.Healthy;
         private Action terminate;
         private Thread appWorker;
         private Thread traceWorker;
@@ -49,7 +50,50 @@ namespace readboard
         private int tailIndex;
         private int tailCount;
         private bool hooksInstalled;
-        private bool disposed;
+        private volatile bool disposed;
+        private readonly long epoch = System.Diagnostics.Stopwatch.GetTimestamp();
+        private readonly SyncJournal daily;
+        private readonly SyncJournal detailed;
+        private long sequence;
+        private long connection;
+        private ulong session;
+        private JournalConnection active;
+        internal long Run { get; }
+
+        internal JournalConnection Offer() => new(this, Interlocked.Increment(ref connection));
+
+        internal void Activate(JournalConnection next)
+        {
+            lock (sync)
+            {
+                active = next;
+                Record(next, 0, new SyncEvent(SyncStage.Connection, SyncOutcome.Ready));
+            }
+        }
+
+        internal void Disconnect()
+        {
+            lock (sync)
+            {
+                active?.Record(0, new SyncEvent(SyncStage.Connection, SyncOutcome.Closed));
+                active = null;
+                trace = LoggingToggle.Off;
+            }
+        }
+
+        internal void Record(JournalConnection sender, long frame, SyncEvent value)
+        {
+            lock (sync)
+            {
+                if (disposed || sender != active || daily == null)
+                    return;
+                long us = JournalConnection.Elapsed(epoch);
+                if (diagnostics == LoggingToggle.On && value.Stage != SyncStage.Inbound)
+                    daily.Submit(++sequence, us, 0, sender.Id, frame, value);
+                if (trace == LoggingToggle.On)
+                    detailed.Submit(++sequence, us, session, sender.Id, frame, value);
+            }
+        }
 
         private LoggingRuntime(LoggingRuntimeOptions options)
         {
@@ -63,13 +107,25 @@ namespace readboard
 
             pathResolution = LoggingPathResolver.Resolve(launchOptions, options.LocalAppData);
             launchReason = pathResolution.InitialReason;
-            InitializePersistence();
+            InitializePersistence(options.StartWorkers);
+            if (logRoot != null && launchOptions.LoggingKind == LoggingLaunchKind.Contract)
+            {
+                Run = (clock.UtcNow.Ticks - DateTime.UnixEpoch.Ticks) * 100 + Random.Shared.Next(100);
+                daily = new SyncJournal(logRoot, Run, false, clock, fileSystem);
+                detailed = new SyncJournal(logRoot, Run, true, clock, fileSystem);
+            }
 
             loggerFactory = new LoggerFactory(new ILoggerProvider[] { new ReadBoardLoggerProvider(this) });
             logger = loggerFactory.CreateLogger("logging");
 
             if (options.StartWorkers)
                 StartWorkers();
+            else
+            {
+                appSink.Cleanup();
+                traceSink.Cleanup();
+                crashSink.Cleanup();
+            }
         }
 
         public ILoggerFactory LoggerFactory
@@ -145,6 +201,7 @@ namespace readboard
             return new BoardDebugDiagnosticsWriter(new BoardDebugDiagnosticsWriterOptions
             {
                 RootDirectory = CaptureDirectory,
+                ProcessSessionId = ProcessSessionId,
                 IsEnabled = delegate
                 {
                     if (kind == LoggingLaunchKind.Legacy)
@@ -178,6 +235,14 @@ namespace readboard
                 LoggingPersistenceHealth crashHealth = crashSink == null
                     ? LoggingPersistenceHealth.Unavailable
                     : crashSink.Health;
+                if (probeHealth > appHealth)
+                    appHealth = probeHealth;
+                if (daily != null && daily.Health > appHealth)
+                    appHealth = daily.Health;
+                if (detailed != null && detailed.Health > traceHealth)
+                    traceHealth = detailed.Health;
+                int appDrops = LoggingWireContract.CombineDropCount(appQueue.DropCount, daily?.Drops ?? 0);
+                int traceDrops = LoggingWireContract.CombineDropCount(traceQueue.DropCount, detailed?.Drops ?? 0);
                 LoggingPersistenceHealth persistence = LoggingWireContract.WorstPersistence(
                     appHealth,
                     traceHealth,
@@ -196,9 +261,9 @@ namespace readboard
                     CrashHealth = crashHealth,
                     CaptureHealth = captureHealth,
                     Persistence = persistence,
-                    RuntimeDropCount = appQueue.DropCount,
-                    TraceDropCount = traceQueue.DropCount,
-                    DropCount = LoggingWireContract.CombineDropCount(appQueue.DropCount, traceQueue.DropCount),
+                    RuntimeDropCount = appDrops,
+                    TraceDropCount = traceDrops,
+                    DropCount = LoggingWireContract.CombineDropCount(appDrops, traceDrops),
                     Reason = ResolveReason(persistence)
                 };
             }
@@ -215,8 +280,11 @@ namespace readboard
                     diagnostics = request.Diagnostics;
                 if (request.Capture != LoggingToggle.Unknown)
                     capture = request.Capture;
+                if (request.Trace == LoggingToggle.On && trace != LoggingToggle.On)
+                    session++;
                 if (request.Trace != LoggingToggle.Unknown)
                     trace = request.Trace;
+                active?.Record(0, new SyncEvent(SyncStage.Control, SyncOutcome.Ok));
             }
 
             return LoggingWireContract.ToObserved(request.RequestId, Observe());
@@ -232,14 +300,6 @@ namespace readboard
                 if (LoggingJsonlSerializer.ContainsSecret(record))
                     return;
 
-                record.ProcessSessionId = ProcessSessionId;
-                if (record.HostSessionId == null)
-                    record.HostSessionId = HostSessionId;
-                if (record.TimestampUtc == default(DateTime))
-                    record.TimestampUtc = clock.UtcNow;
-                if (string.IsNullOrEmpty(record.Stream))
-                    record.Stream = record.Level <= LogLevel.Debug ? LoggingStreams.Trace : LoggingStreams.App;
-
                 bool traceEnabled;
                 bool diagnosticsEnabled;
                 lock (sync)
@@ -250,6 +310,7 @@ namespace readboard
 
                 if (record.DiagnosticOnly && !diagnosticsEnabled)
                     return;
+                record = LoggingProjection.Project(record, ProcessSessionId, clock.UtcNow);
                 if (string.Equals(record.Stream, LoggingStreams.Trace, StringComparison.Ordinal)
                     && !traceEnabled)
                 {
@@ -292,24 +353,7 @@ namespace readboard
             record.Level = ParseSemanticLevel(message.Level);
             record.Stream = record.Level <= LogLevel.Debug ? LoggingStreams.Trace : LoggingStreams.App;
             record.EventId = message.Key;
-            record.Module = module;
             record.SemanticKey = message.Key;
-            record.SemanticArgs = new Dictionary<string, LoggingField>();
-            IReadOnlyList<object> arguments = message.Arguments;
-            if (arguments != null)
-            {
-                for (int i = 0; i < arguments.Count; i++)
-                {
-                    record.SemanticArgs[i.ToString(CultureInfo.InvariantCulture)] = LoggingField.Safe(arguments[i]);
-                }
-            }
-            if (!string.IsNullOrEmpty(message.DiagnosticDetail))
-            {
-                record.Fields = new Dictionary<string, LoggingField>();
-                record.Fields["diagnosticDetail"] = LoggingField.Tagged(
-                    LoggingSanitizer.SanitizeText(message.DiagnosticDetail, LoggingLimits.MaxFieldChars),
-                    LoggingPrivacy.UserText);
-            }
             Write(record);
         }
 
@@ -334,6 +378,7 @@ namespace readboard
             record.Exception = exception;
             record.Fields = new Dictionary<string, LoggingField>();
             record.Fields["kind"] = LoggingField.Safe(kind ?? "unhandled");
+            record = LoggingProjection.Project(record, ProcessSessionId, record.TimestampUtc);
             record.CrashTail = SnapshotTail();
             PersistCrash(record);
         }
@@ -385,6 +430,8 @@ namespace readboard
             {
                 Pump(appQueue, appSink);
                 Pump(traceQueue, traceSink);
+                while (daily?.Pump() == true) { }
+                while (detailed?.Pump() == true) { }
                 return;
             }
 
@@ -400,15 +447,25 @@ namespace readboard
             disposed = true;
             Volatile.Write(ref running, 0);
             pulse.Set();
-            bool appJoined = appWorker == null || appWorker.Join(1000);
-            bool traceJoined = traceWorker == null || traceWorker.Join(1000);
-            if (appJoined)
-                Pump(appQueue, appSink);
-            if (traceJoined)
-                Pump(traceQueue, traceSink);
             UninstallCrashHandlers();
             loggerFactory.Dispose();
-            pulse.Dispose();
+            if (appWorker == null)
+            {
+                Pump(appQueue, appSink);
+                Pump(traceQueue, traceSink);
+                daily?.Finish();
+                detailed?.Finish();
+                pulse.Dispose();
+                return;
+            }
+            // Let a healthy writer seal its segment after the UI returns. A stuck disk
+            // cannot keep the process alive past this single bounded grace period.
+            new Thread(() =>
+            {
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                if (appWorker.Join(250) && traceWorker.Join(Math.Max(0, 250 - (int)elapsed.ElapsedMilliseconds)))
+                    pulse.Dispose();
+            }) { Name = "readboard-log-close" }.Start();
         }
 
         private static LoggingRuntime CreateUnavailable(LoggingRuntimeOptions options)
@@ -437,52 +494,30 @@ namespace readboard
             return new LoggingRuntime(safe);
         }
 
-        private void InitializePersistence()
+        private void InitializePersistence(bool asynchronous)
         {
-            bool canPrepareRoot = pathResolution != null
-                && pathResolution.AllowsPersistence
-                && !string.IsNullOrWhiteSpace(pathResolution.CandidateRoot)
-                && fileSystem.TryCreateDirectory(pathResolution.CandidateRoot);
-            if (canPrepareRoot)
+            logRoot = pathResolution.AllowsPersistence ? pathResolution.CandidateRoot : null;
+            if (logRoot != null && !asynchronous && !fileSystem.TryCreateDirectory(logRoot))
+                logRoot = null;
+            var initial = logRoot == null ? LoggingPersistenceHealth.Unavailable : LoggingPersistenceHealth.Healthy;
+            if (logRoot == null)
             {
-                logRoot = pathResolution.CandidateRoot;
-                LoggingPersistenceHealth initialHealth = ProbePersistence(logRoot);
-                appSink = new RollingFileSink(LoggingStreams.App, logRoot, clock, fileSystem, initialHealth);
-                traceSink = new RollingFileSink(LoggingStreams.Trace, logRoot, clock, fileSystem, initialHealth);
-                crashSink = new RollingFileSink(LoggingStreams.Crash, logRoot, clock, fileSystem, initialHealth);
-                if (initialHealth == LoggingPersistenceHealth.Unavailable)
-                {
-                    captureHealth = LoggingPersistenceHealth.Unavailable;
-                    if (launchReason == LoggingFailureReason.Applied)
-                        launchReason = LoggingFailureReason.PathUnavailable;
-                    return;
-                }
-
-                appSink.Cleanup();
-                traceSink.Cleanup();
-                crashSink.Cleanup();
-                return;
+                captureHealth = initial;
+                if (launchReason == LoggingFailureReason.Applied)
+                    launchReason = LoggingFailureReason.PathUnavailable;
             }
-
-            logRoot = null;
-            captureHealth = LoggingPersistenceHealth.Unavailable;
-            LoggingPersistenceHealth unavailable = LoggingPersistenceHealth.Unavailable;
-            appSink = new RollingFileSink(LoggingStreams.App, null, clock, fileSystem, unavailable);
-            traceSink = new RollingFileSink(LoggingStreams.Trace, null, clock, fileSystem, unavailable);
-            crashSink = new RollingFileSink(LoggingStreams.Crash, null, clock, fileSystem, unavailable);
-            if (pathResolution != null
-                && pathResolution.AllowsPersistence
-                && launchReason == LoggingFailureReason.Applied)
-            {
-                launchReason = LoggingFailureReason.PathUnavailable;
-            }
+            else
+                probeHealth = asynchronous ? LoggingPersistenceHealth.Degraded : ProbePersistence(logRoot);
+            appSink = new RollingFileSink(LoggingStreams.App, logRoot, clock, fileSystem, initial);
+            traceSink = new RollingFileSink(LoggingStreams.Trace, logRoot, clock, fileSystem, initial);
+            crashSink = new RollingFileSink(LoggingStreams.Crash, logRoot, clock, fileSystem, initial);
         }
 
         private LoggingPersistenceHealth ProbePersistence(string root)
         {
             string probePath = Path.Combine(
                 root,
-                ".readboard-write-probe-" + (ProcessSessionId ?? "startup") + ".tmp");
+                ".readboard-write-probe-" + Guid.NewGuid().ToString("N") + ".tmp");
             bool wrote = fileSystem.TryWriteAllBytes(probePath, Array.Empty<byte>());
             bool removed = fileSystem.TryDelete(probePath);
             if (!wrote)
@@ -507,24 +542,30 @@ namespace readboard
 
         private void AppWorkerLoop()
         {
-            WorkerLoop(appQueue, appSink);
+            if (logRoot != null)
+                probeHealth = ProbePersistence(logRoot);
+            crashSink.Cleanup();
+            WorkerLoop(appQueue, appSink, daily);
         }
 
         private void TraceWorkerLoop()
         {
-            WorkerLoop(traceQueue, traceSink);
+            WorkerLoop(traceQueue, traceSink, detailed);
         }
 
-        private void WorkerLoop(BoundedLogQueue queue, RollingFileSink sink)
+        private void WorkerLoop(BoundedLogQueue queue, RollingFileSink sink, SyncJournal journal)
         {
+            sink.Cleanup();
             while (Volatile.Read(ref running) != 0)
             {
-                if (!PumpOnce(queue, sink))
+                bool wrote = journal?.Pump() == true;
+                if (!PumpOnce(queue, sink) && !wrote)
                 {
                     pulse.Wait(100);
                     pulse.Reset();
                 }
             }
+            journal?.Finish();
             Pump(queue, sink);
         }
 
@@ -537,25 +578,26 @@ namespace readboard
 
         private bool PumpOnce(BoundedLogQueue queue, RollingFileSink sink)
         {
-            LoggingRecord record;
-            if (queue == null || !queue.TryDequeue(out record))
+            if (!queue.TryDequeue(out LoggingRecord record))
                 return false;
-            Persist(sink, record);
+            if (!LoggingJsonlSerializer.TrySerialize(record, out string line))
+                return true;
+            int count = 1;
+            System.Text.StringBuilder batch = null;
+            while (count < 64 && queue.TryDequeue(out record))
+            {
+                if (LoggingJsonlSerializer.TrySerialize(record, out string next))
+                {
+                    batch ??= new System.Text.StringBuilder(line);
+                    batch.Append('\n').Append(next);
+                    count++;
+                }
+            }
+            if (sink.TryWriteLine(batch?.ToString() ?? line))
+                probeHealth = LoggingPersistenceHealth.Healthy;
+            else
+                queue.NoteFailed(count);
             return true;
-        }
-
-        private void Persist(RollingFileSink sink, LoggingRecord record)
-        {
-            try
-            {
-                string line;
-                if (sink == null || !LoggingJsonlSerializer.TrySerialize(record, out line))
-                    return;
-                sink.TryWriteLine(line);
-            }
-            catch
-            {
-            }
         }
 
         private void PersistCrash(LoggingRecord record)
@@ -625,6 +667,8 @@ namespace readboard
             if (launchReason == LoggingFailureReason.PathUnavailable)
                 return LoggingFailureReason.PathUnavailable;
             if (persistence == LoggingPersistenceHealth.Degraded
+                || daily?.Health == LoggingPersistenceHealth.Unavailable
+                || detailed?.Health == LoggingPersistenceHealth.Unavailable
                 || (appSink != null && appSink.HasWriterFault)
                 || (traceSink != null && traceSink.HasWriterFault)
                 || (crashSink != null && crashSink.HasWriterFault))

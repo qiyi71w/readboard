@@ -38,6 +38,8 @@ namespace readboard
         private SessionState sessionState;
         private IProtocolCommandHost host;
         private LoggingHandshakeController loggingHandshake;
+        private EventHandler<string> inboundHandler;
+        private JournalConnection Journal => loggingHandshake?.Active;
 
         public SyncSessionCoordinator(IReadBoardTransport transport, IReadBoardProtocolAdapter protocolAdapter)
             : this(transport, protocolAdapter, TimeProvider.System)
@@ -189,7 +191,8 @@ namespace readboard
             int startedGeneration = Interlocked.Increment(ref inboundProtocolGeneration);
             outboundProtocolDispatcher.Open();
             acceptingInboundProtocolMessages = true;
-            transport.MessageReceived += OnMessageReceived;
+            inboundHandler = (_, line) => OnMessageReceived(startedGeneration, line);
+            transport.MessageReceived += inboundHandler;
             transportDisconnectedHandler = (_, _) => OnTransportDisconnected(startedGeneration);
             transport.Disconnected += transportDisconnectedHandler;
             transport.Start();
@@ -209,7 +212,9 @@ namespace readboard
             acceptingInboundProtocolMessages = false;
             Interlocked.Increment(ref inboundProtocolGeneration);
             StopSyncSessionCore(waitForWorkers);
-            transport.MessageReceived -= OnMessageReceived;
+            transport.MessageReceived -= inboundHandler;
+            inboundHandler = null;
+            loggingHandshake?.Disconnect();
             transport.Disconnected -= transportDisconnectedHandler;
             transportDisconnectedHandler = null;
             CancelPendingMove();
@@ -305,6 +310,11 @@ namespace readboard
                     return false;
                 if (!sessionState.PendingMove.TryQueue(request, timeProvider))
                     return false;
+                pendingConnection = Journal;
+                pendingId = pendingConnection?.NextMove() ?? 0;
+                pendingStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                pendingConnection?.Record(0, new SyncEvent(SyncStage.Pending, SyncOutcome.Queued,
+                    Move: pendingId, Verify: request.VerifyMove));
                 return true;
             }
         }
@@ -344,18 +354,27 @@ namespace readboard
                     bool completed = sessionState.PendingMove.TryConsumeResult(
                         sessionState.KeepSync, out PlaceRequestExecutionResult result);
                     if (completed)
+                    {
+                        pendingConnection?.Record(0, new SyncEvent(SyncStage.Result,
+                            !result.ShouldSendResponse ? SyncOutcome.Cancelled : result.Success ? SyncOutcome.Ok : SyncOutcome.Failed,
+                            JournalConnection.Elapsed(pendingStart), pendingId));
+                        pendingConnection = null;
                         return result;
+                    }
                 }
                 pendingMoveEvent.WaitOne(PendingMoveWaitTimeoutMs);
             }
         }
 
-        private void ResolvePendingMove(BoardSnapshot snapshot, int boardWidth)
+        private void ResolvePendingMove(RecognizedSyncSample sample, int boardWidth)
         {
             bool shouldSignal;
             lock (stateLock)
             {
-                sessionState.PendingMove.Observe(snapshot, boardWidth);
+                var confirmation = sessionState.PendingMove.Observe(sample.Snapshot, boardWidth);
+                if (confirmation.HasValue && pendingConnection == sample.Connection)
+                    pendingConnection?.Record(sample.Number, new SyncEvent(SyncStage.Confirmation,
+                        confirmation.Value, JournalConnection.Elapsed(pendingStart), pendingId));
                 shouldSignal = sessionState.PendingMove.HasCompletedResult;
             }
             if (shouldSignal)
@@ -406,7 +425,7 @@ namespace readboard
             {
                 OutboundBoardSnapshotBatch batch = TryBuildOutboundBoardSnapshotBatch(snapshot);
                 if (batch != null)
-                    outboundBoardSnapshotEmitter.EmitWhileSynchronized(batch);
+                    EmitRecordedBatch(batch, null);
             });
         }
 
@@ -540,6 +559,7 @@ namespace readboard
             SendPlayAndRearmBoardSnapshotForGmaWhileSynchronized(
                 protocolAdapter.CreatePlayMessage(color, time, playouts, firstPolicy, moveMode),
                 moveMode);
+            Journal?.Record(0, new SyncEvent(SyncStage.Authorization, SyncOutcome.Enabled, Path: (int)colorMode));
             LoggingRuntime logging = Program.CurrentContext == null ? null : Program.CurrentContext.Logging;
             if (logging != null && logging.Observe().Diagnostics == LoggingToggle.On)
             {
@@ -553,11 +573,8 @@ namespace readboard
                     Fields = new Dictionary<string, LoggingField>
                     {
                         ["color"] = LoggingField.Safe(color),
-                        ["colorMode"] = LoggingField.Safe(colorMode.ToString()),
-                        ["moveMode"] = LoggingField.Safe(moveMode.ToString()),
-                        ["time"] = LoggingField.Safe(time),
-                        ["playouts"] = LoggingField.Safe(playouts),
-                        ["firstPolicy"] = LoggingField.Safe(firstPolicy)
+                        ["colorMode"] = LoggingField.Safe(colorMode),
+                        ["moveMode"] = LoggingField.Safe(moveMode)
                     }
                 });
             }
@@ -660,6 +677,7 @@ namespace readboard
             {
                 outboundProtocolDispatcher.SendMessageWhileSynchronized(
                     protocolAdapter.CreateStopAutoPlayMessage());
+                Journal?.Record(0, new SyncEvent(SyncStage.Authorization, SyncOutcome.Disabled));
             }
             ClearSentAutoPlayAuthorization();
         }
@@ -719,16 +737,26 @@ namespace readboard
             });
         }
 
-        private void OnMessageReceived(object sender, string rawLine)
+        private void OnMessageReceived(int receivedGeneration, string rawLine)
         {
-            if (!acceptingInboundProtocolMessages)
+            if (!acceptingInboundProtocolMessages || receivedGeneration != Volatile.Read(ref inboundProtocolGeneration))
                 return;
-            if (loggingHandshake != null && loggingHandshake.TryHandleInbound(rawLine))
-                return;
-            int receivedGeneration = Volatile.Read(ref inboundProtocolGeneration);
+            if (loggingHandshake != null && rawLine != null && rawLine.TrimStart().StartsWith("readboard", StringComparison.Ordinal))
+            {
+                bool handled = false;
+                outboundProtocolDispatcher.ExecuteBatch(() =>
+                {
+                    if (receivedGeneration == Volatile.Read(ref inboundProtocolGeneration))
+                        handled = loggingHandshake.TryHandleInbound(rawLine);
+                });
+                if (handled)
+                    return;
+            }
             ProtocolMessage message = protocolAdapter.ParseInbound(rawLine);
             IProtocolCommandHost currentHost = host;
             Action command = CreateDispatchCommand(currentHost, message);
+            Journal?.Record(0, new SyncEvent(SyncStage.Inbound,
+                command == null ? SyncOutcome.Unknown : SyncOutcome.Received, Path: (int?)message?.Kind ?? 0));
             if (command == null || currentHost == null)
                 return;
             currentHost.DispatchProtocolCommand(delegate
@@ -849,6 +877,7 @@ namespace readboard
                     if (sample == null || !sample.AllowConfirmation || stableSnapshotConfirmed)
                         return null;
                     stableSnapshotConfirmed = true;
+                    sample.Stable = true;
                 }
                 else
                 {
@@ -874,6 +903,9 @@ namespace readboard
         private void ResetSyncCachesCore()
         {
             snapshotCacheGeneration++;
+            previousCells = null;
+            previousConnection = null;
+            latestFrame = 0;
             stableSnapshotConfirmed = false;
             sessionState.LastBoardPayload = null;
             sessionState.LastOverlayProtocolLine = null;

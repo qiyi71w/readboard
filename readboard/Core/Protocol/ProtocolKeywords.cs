@@ -68,6 +68,10 @@ namespace readboard
         internal const string YikeSyncStart = "yikeSyncStart";
         internal const string YikeSyncStop = "yikeSyncStop";
         internal const string YikeBrowserSyncStop = "yikeBrowserSyncStop";
+        internal const string JournalOpen = "readboardJournalOpen";
+        internal const string JournalReady = "readboardJournalReady";
+        internal const string JournalAccept = "readboardJournalAccept";
+        internal const string JournalFrame = "readboardJournalFrame";
         internal const string LoggingCapability = "readboardLoggingV1";
         internal const string LoggingSet = "readboardLoggingSet";
         internal const string LoggingObserved = "readboardLoggingObserved";

@@ -13,6 +13,35 @@ namespace Readboard.VerificationTests.Logging
         private const string RequestTwo = "cmVxdWVzdDI";
 
         [Fact]
+        public void JournalRequiresCapabilityAndExactOfferOnThisConnection()
+        {
+            var fs = new MemoryLoggingFileSystem();
+            var options = LoggingHarness.Contract(diagnostics: true);
+            using var runtime = LoggingHarness.Start(options, fs);
+            var sent = new List<string>();
+            var handshake = new LoggingHandshakeController(options, runtime, sent.Add);
+            string open = "readboardJournalOpen " + options.ProcessSessionId + " " + RequestOne;
+            handshake.TryHandleInbound(open);
+            Assert.Empty(sent);
+            handshake.EmitCapability();
+            handshake.TryHandleInbound(open.Replace(options.ProcessSessionId, "old"));
+            Assert.Single(sent);
+            Assert.True(handshake.TryHandleInbound(open));
+            Assert.StartsWith("readboardJournalReady " + options.ProcessSessionId + " " + RequestOne + " ", sent[1]);
+            string accept = sent[1].Replace("Ready", "Accept");
+            handshake.TryHandleInbound(accept.Replace(RequestOne, RequestTwo));
+            Assert.Null(handshake.Active);
+            Assert.True(handshake.TryHandleInbound(accept));
+            Assert.NotNull(handshake.Active);
+            Assert.Equal(LoggingToggle.Off, runtime.Observe().Capture);
+            handshake.Disconnect();
+            handshake.EmitCapability();
+            handshake.TryHandleInbound(open);
+            Assert.NotEqual(sent[1], sent[3]);
+            handshake.TryHandleInbound(accept);
+            Assert.Null(handshake.Active);
+        }
+        [Fact]
         public void EmitCapability_AfterContractReady_UsesLiveObservedPersistence()
         {
             MemoryLoggingFileSystem fileSystem = new MemoryLoggingFileSystem();

@@ -112,11 +112,11 @@ namespace Readboard.VerificationTests.Logging
             }
         }
 
-        public bool TryAppend(string path, byte[] bytes)
+        public bool TryAppend(string path, ReadOnlySpan<byte> bytes)
         {
             if (BlockAppend != null)
                 BlockAppend.Wait();
-            if (FailAppend || bytes == null)
+            if (FailAppend)
                 return false;
             lock (sync)
             {
@@ -134,7 +134,7 @@ namespace Readboard.VerificationTests.Logging
                 }
                 byte[] next = new byte[file.Content.Length + bytes.Length];
                 Buffer.BlockCopy(file.Content, 0, next, 0, file.Content.Length);
-                Buffer.BlockCopy(bytes, 0, next, file.Content.Length, bytes.Length);
+                bytes.CopyTo(next.AsSpan(file.Content.Length));
                 file.Content = next;
                 if (file.ReportedLength.HasValue)
                     file.ReportedLength = file.ReportedLength.Value + bytes.Length;
@@ -143,6 +143,10 @@ namespace Readboard.VerificationTests.Logging
             }
         }
 
+        public bool StartsWith(string path, ReadOnlySpan<byte> prefix)
+        {
+            return TryReadAllBytes(path, out byte[] bytes) && bytes.AsSpan().StartsWith(prefix);
+        }
         public bool TryMove(string sourcePath, string destinationPath)
         {
             lock (sync)

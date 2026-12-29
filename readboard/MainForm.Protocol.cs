@@ -86,8 +86,8 @@ namespace readboard
                 }
                 catch (Exception sendErrorException)
                 {
-                    System.Diagnostics.Trace.TraceError(ex.ToString());
-                    System.Diagnostics.Trace.TraceError(sendErrorException.ToString());
+                    System.Diagnostics.Trace.TraceError(LoggingProjection.Failure(ex));
+                    System.Diagnostics.Trace.TraceError(LoggingProjection.Failure(sendErrorException));
                 }
             }
         }

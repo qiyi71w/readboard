@@ -290,7 +290,7 @@ namespace readboard
                         observation.HostedInstallAvailable);
                     return;
                 case WebViewUpdateCheckObservationKind.Failed:
-                    Trace.TraceError(observation.Exception.ToString());
+                    Trace.TraceError(LoggingProjection.Failure(observation.Exception));
                     webViewUpdateState = CreateWebViewUpdateCheckFailedState(
                         SemanticMessage.Create("Update_checkFailed"),
                         SemanticMessage.CreateWithDiagnostic(
@@ -376,7 +376,7 @@ namespace readboard
             }
             catch (Exception exception)
             {
-                Trace.TraceError(exception.ToString());
+                Trace.TraceError(LoggingProjection.Failure(exception));
                 ActivateWebViewManualDownloadFallback(
                     SemanticMessage.Create("Update_openDownloadFailed"));
             }

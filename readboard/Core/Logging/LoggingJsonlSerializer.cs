@@ -51,25 +51,6 @@ namespace readboard
             return builder.ToString();
         }
 
-        public static string SanitizeException(Exception exception)
-        {
-            if (exception == null)
-                return null;
-
-            StringBuilder builder = new StringBuilder();
-            builder.Append(exception.GetType().FullName);
-            if (!string.IsNullOrEmpty(exception.Message))
-            {
-                builder.Append(": ");
-                builder.Append(exception.Message);
-            }
-            if (!string.IsNullOrEmpty(exception.StackTrace))
-            {
-                builder.Append(' ');
-                builder.Append(exception.StackTrace);
-            }
-            return SanitizeText(builder.ToString(), LoggingLimits.MaxExceptionChars);
-        }
     }
 
     internal static class LoggingJsonlSerializer
@@ -95,15 +76,14 @@ namespace readboard
             {
                 Utf8JsonWriter writer = new Utf8JsonWriter(buffer, writerOptions);
                 writer.WriteStartObject();
+                writer.WriteNumber("projection", 1);
                 writer.WriteString("ts", FormatTimestamp(record.TimestampUtc));
                 writer.WriteString("level", FormatLevel(record.Level));
                 writer.WriteString("stream", string.IsNullOrEmpty(record.Stream) ? LoggingStreams.App : record.Stream);
                 writer.WriteString("eventId", string.IsNullOrEmpty(record.EventId) ? "runtime.log" : record.EventId);
                 if (!string.IsNullOrEmpty(record.Module))
                     writer.WriteString("module", record.Module);
-                WriteTaggedString(writer, "hostSessionId", record.HostSessionId, LoggingPrivacy.SessionId);
                 WriteTaggedString(writer, "processSessionId", record.ProcessSessionId, LoggingPrivacy.SessionId);
-                WriteTaggedString(writer, "correlationId", record.CorrelationId, LoggingPrivacy.SessionId);
                 WriteFields(writer, record);
                 WriteSemantic(writer, record);
                 WriteTail(writer, record.CrashTail);
@@ -145,20 +125,7 @@ namespace readboard
             }
             if (hasException)
             {
-                if (record.Fields == null || !record.Fields.ContainsKey("exceptionType"))
-                {
-                    WriteField(
-                        writer,
-                        "exceptionType",
-                        LoggingField.Safe(record.Exception.GetType().FullName));
-                }
-                if (record.Fields == null || !record.Fields.ContainsKey("exception"))
-                {
-                    WriteField(
-                        writer,
-                        "exception",
-                        LoggingField.Safe(LoggingSanitizer.SanitizeException(record.Exception)));
-                }
+                WriteField(writer, "failure", LoggingField.Safe(LoggingProjection.Failure(record.Exception)));
             }
             writer.WriteEndObject();
         }
