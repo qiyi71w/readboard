@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
+using Readboard.VerificationTests.Support;
 using readboard;
 
 namespace Readboard.VerificationTests.Logging
@@ -118,7 +119,8 @@ namespace Readboard.VerificationTests.Logging
         public bool TryAppend(string path, ReadOnlySpan<byte> bytes)
         {
             AppendEntered?.Set();
-            BlockAppend?.Wait();
+            if (BlockAppend is { } release)
+                VerificationCompletion.Wait(release, "Blocked append was not released.");
             if (FailAppend)
                 return false;
             if (FailNextAppends > 0)
@@ -181,7 +183,7 @@ namespace Readboard.VerificationTests.Logging
                 string source = Normalize(sourcePath);
                 string destination = Normalize(destinationPath);
                 MemoryFile file;
-                if (!files.TryGetValue(source, out file))
+                if (files.ContainsKey(destination) || !files.TryGetValue(source, out file))
                     return false;
                 AddDirectory(Parent(destination));
                 files[destination] = file;

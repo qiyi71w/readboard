@@ -2,8 +2,10 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using Microsoft.Extensions.Logging;
+using Readboard.VerificationTests.Support;
 using readboard;
 using Xunit;
 
@@ -42,7 +44,9 @@ namespace Readboard.VerificationTests.Logging
             Assert.DoesNotContain("_MARK", app + crash);
             Assert.Contains("\"canSend\":{\"value\":true", app);
             Assert.Contains("fox.autoplay.request", crash);
-            Assert.Contains("io", crash);
+            using var document = JsonDocument.Parse(crash);
+            var failure = document.RootElement.GetProperty("fields").GetProperty("failure");
+            Assert.Equal("io", failure.GetProperty("value").GetString());
             Assert.Contains(LoggingHarness.ProcessSessionId, crash);
         }
         [Fact]
@@ -60,7 +64,7 @@ namespace Readboard.VerificationTests.Logging
                 try
                 {
                     runtime.Write(new LoggingRecord { EventId = "runtime.noise", Stream = LoggingStreams.App });
-                    Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+                    VerificationCompletion.Wait(entered, "Writer never entered the blocked append.");
                     for (int i = 0; i < LoggingLimits.QueueCapacity + 64; i++)
                     {
                         runtime.Write(new LoggingRecord
@@ -184,13 +188,13 @@ namespace Readboard.VerificationTests.Logging
             });
             try
             {
-                Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
-                Assert.True(terminated.Wait(TimeSpan.FromSeconds(2)));
+                VerificationCompletion.Wait(entered, "Crash append did not start.");
+                VerificationCompletion.Wait(terminated, "Termination was not requested while the sink was blocked.");
             }
             finally
             {
                 released.Set();
-                await callback;
+                await VerificationCompletion.WaitAsync(callback, "Crash callback did not return.");
             }
         }
 

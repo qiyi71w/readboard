@@ -3,6 +3,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Readboard.VerificationTests.Support;
 using Xunit;
 using readboard;
 
@@ -105,8 +106,8 @@ namespace Readboard.VerificationTests.Protocol
                 });
                 Assert.True(coordinator.TryRunOneTimeSync());
                 Assert.Equal(fixture.BaseProtocolLines, LastBoard(transport, fixture.BoardHeight));
-                await recording.CompleteAsync();
-                await recording.RevokeAsync();
+                await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Frame recording did not drain.");
+                await VerificationCompletion.WaitAsync(recording.RevokeAsync(), "Frame revocation did not finish.");
                 platform.Variant = ReplayVariant.Changed;
                 Assert.True(coordinator.TryRunOneTimeSync());
                 Assert.Equal(fixture.ChangedProtocolLines, LastBoard(transport, fixture.BoardHeight));
@@ -116,7 +117,7 @@ namespace Readboard.VerificationTests.Protocol
             }
             finally
             {
-                await recording.RevokeAsync();
+                await VerificationCompletion.WaitAsync(recording.RevokeAsync(), "Frame revocation did not finish.");
                 Directory.Delete(directory, recursive: true);
             }
         }
