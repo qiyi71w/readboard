@@ -378,6 +378,16 @@ namespace Readboard.VerificationTests.Diagnostics
             Assert.Equal(count, sent.Count);
             Assert.Contains(" 7 6 off ", sent.Last());
             var history = controller.History;
+            await Flush(history);
+            string query = $"readboardHistoryQuery {id} {nonce} ";
+            controller.TryHandleInbound(query + "8");
+            count++;
+            Assert.Equal(count, sent.Count);
+            Assert.Equal($"readboardHistoryObserved {id} {nonce} 8 6 off ready 6 2147483648 7 " +
+                "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2", sent.Last());
+            controller.TryHandleInbound(query + "8");
+            controller.TryHandleInbound(query + "7");
+            Assert.Equal(count, sent.Count);
             controller.Disconnect();
             controller.TryHandleInbound(enable);
             Assert.Equal(count, sent.Count);

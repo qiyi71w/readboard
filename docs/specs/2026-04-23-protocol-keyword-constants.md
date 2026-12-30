@@ -19,6 +19,12 @@
 - Lizzie parser 必须容忍并消费 ReadBoard 新增的 outbound 行；旧端不能因为未知 `lastMoveSource` 行破坏普通同步。
 - 仅常量化不允许改 `LegacyProtocolAdapter` 的 parse / emit 语义。
 
+## 诊断关联与棋盘截图
+
+- 日志契约 V1 的开关和回执保持原格式。宿主向声明日志能力的助手发送 `readboardJournalOpen`；助手用 `readboardJournalReady` 回显进程和探测标识，并给出运行号与连接号。宿主用 `readboardJournalAccept` 确认同一组字段。此后助手在棋盘行前发送 `readboardJournalFrame`，标明运行、连接和帧号。
+- 连接确认后，宿主以 `readboardHistoryOpen` 探测留图能力。助手用 `readboardHistoryReady` 回显请求号并给出挑战值和版本 2。探测不授权留图。宿主用 `readboardHistorySet` 提交授权状态、限额及同步会话，用 `readboardHistoryQuery` 查询已设置的状态。助手用 `readboardHistoryObserved` 回复当前状态及统计。请求号按连接严格递增，过期或不匹配的请求不回复。
+- 完整字段、会话限制和兼容条件见[开发说明](../DEVELOPMENT.md)。
+
 ## 2026-07-12 增量控制命令
 
 WebView2 控制中心新增三组可选能力，所有既有 wire 文本保持逐字不变：

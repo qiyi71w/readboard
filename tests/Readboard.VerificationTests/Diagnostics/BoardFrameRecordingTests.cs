@@ -43,7 +43,7 @@ namespace Readboard.VerificationTests.Diagnostics
             Assert.True(recording.TryRecord(changed, changed.Viewport));
             Assert.True(recording.TryRecord(null, null));
             Assert.True(recording.TryRecord(changed, changed.Viewport));
-            await recording.CompleteAsync();
+            await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Frame recording did not drain.");
 
             Assert.Equal(2, Groups.Length);
             DecodedBoardFrame[] frames = Groups.SelectMany(BoardFrameGroup.Read).ToArray();
@@ -73,7 +73,7 @@ namespace Readboard.VerificationTests.Diagnostics
             Assert.True(recording.TryRecord(frame, null));
             Assert.True(recording.TryRecord(frame, frame.Viewport));
             Assert.True(recording.TryRecord(frame, new BoardViewport { SourceBounds = new PixelRect(7, 3, 19, 21) }));
-            await recording.CompleteAsync();
+            await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Frame recording did not drain.");
             DecodedBoardFrame[] frames = Groups.SelectMany(BoardFrameGroup.Read).ToArray();
             Assert.Equal(BoardFrameKind.Missing, frames[0].Kind);
             Assert.Equal(BoardFrameKind.Missing, frames[1].Kind);
@@ -92,7 +92,7 @@ namespace Readboard.VerificationTests.Diagnostics
             Assert.True(recording.TryRecord(Board(1, x: 11), null, 7));
             Assert.True(recording.TryRecord(Board(1, x: 11), null, 8));
             Assert.True(recording.TryRecord(Board(1, x: 11, width: 62), null, 8));
-            await recording.CompleteAsync();
+            await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Frame recording did not drain.");
             Assert.Equal(4, Groups.Length);
             Assert.All(Groups, path => Assert.Equal(BoardFrameKind.Key, Assert.Single(BoardFrameGroup.Read(path)).Kind));
         }
@@ -102,12 +102,12 @@ namespace Readboard.VerificationTests.Diagnostics
         {
             BoardFrameRecording old = BoardFrameRecording.StartAuthorized(directory);
             Assert.True(old.TryRecord(Board(9), null));
-            await old.RevokeAsync();
+            await VerificationCompletion.WaitAsync(old.RevokeAsync(), "Frame revocation did not finish.");
             Assert.False(old.TryRecord(Board(8), null));
             Assert.Empty(Directory.GetFiles(directory));
             BoardFrameRecording current = BoardFrameRecording.StartAuthorized(directory);
             Assert.True(current.TryRecord(Board(7), null));
-            await current.CompleteAsync();
+            await VerificationCompletion.WaitAsync(current.CompleteAsync(), "Frame recording did not drain.");
             var saved = Assert.Single(BoardFrameGroup.Read(Assert.Single(Groups)));
             Assert.Equal(BoardFrameKind.Key, saved.Kind);
             Assert.Equal(Board(7).PixelBuffer.Pixels, saved.Pixels.ToArray());
@@ -202,7 +202,7 @@ namespace Readboard.VerificationTests.Diagnostics
             BoardFrameRecording recording = BoardFrameRecording.StartAuthorized(directory);
             Assert.True(recording.TryRecord(original, null));
             Assert.True(recording.TryRecord(shifted, null));
-            await recording.CompleteAsync();
+            await VerificationCompletion.WaitAsync(recording.CompleteAsync(), "Frame recording did not drain.");
             Assert.Equal(2, Groups.Length);
             var next = Assert.Single(BoardFrameGroup.Read(Groups[1]));
             Assert.Equal(BoardFrameKind.Key, next.Kind);
